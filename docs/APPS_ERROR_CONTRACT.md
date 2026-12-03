@@ -53,6 +53,7 @@ def render_failure(build: dict) -> dict:
 | `service` / `config_path` | 相关服务与 Compose 路径（若有） |
 | `build_context_path` / `dockerfile_path` | 缺失路径（若有） |
 | `base_image` | 拉取失败的镜像引用（若有） |
+| `route_path` / `http_status` / `probe_error_type` | 动态路由探针失败的路径、HTTP 状态码与探针错误类型（若有） |
 | `missing_variables` | 仅 `MISSING_ENVIRONMENT_VARIABLES` |
 | `failure_site` / `stage` / `jenkins_build_number` / `cause` / `location` | 现场上下文（若有） |
 
@@ -70,6 +71,10 @@ def render_failure(build: dict) -> dict:
 | `COMPOSE_CONFIG_ERROR` | `BASE_IMAGE_PULL_FAILED` | application_developer | 是 | 提示改用平台 Harbor `boot-images` 基础镜像或修正镜像标签 |
 | `INFRASTRUCTURE_ERROR` | `BUILDER_PROXY_UNREACHABLE` | platform | 否 | 提示平台构建机网络代理不可达，联系平台排查；若有外部基础镜像也可改用 Harbor |
 | `INFRASTRUCTURE_ERROR` | `REGISTRY_UNREACHABLE` | platform | 否 | 提示平台镜像仓库访问或证书异常，联系平台排查 |
+| `DYNAMIC_ROUTE_ERROR` | `ROUTE_ASSERTION_FAILED` | application_developer | 是 | 提示结合 `probe_result`、`dynamic_report_text` 与 `raw_log_excerpt` 修复路由实现 |
+| `DYNAMIC_ROUTE_ERROR` | `PROBE_RESPONSE_TOO_LARGE` | application_developer | 是 | 提示响应超出正文字节校验上限（仅校验状态码/头部可自动放行） |
+| `DYNAMIC_ROUTE_ERROR` | `PROBE_TIMEOUT` | application_developer | 是 | 提示应用启动或路由响应超时，检查容器日志 |
+| `DYNAMIC_ROUTE_ERROR` | `SERVICE_UNREACHABLE` | application_developer | 是 | 提示服务端口未监听 `0.0.0.0` 或未就绪 |
 
 只有 `MISSING_ENVIRONMENT_VARIABLES` 应驱动环境变量表单。不要把 warnings 或未知错误映射到该表单。
 

@@ -50,6 +50,7 @@ class DynamicCheckService:
         self.probe_client = probe_client or ProbeClient(
             timeout_seconds=settings.route_probe_timeout_seconds,
             max_response_bytes=settings.route_probe_max_response_bytes,
+            allow_truncated_without_body_assertions=True,
         )
         self.log_collector = log_collector or BuildLogCollector(settings, repository)
 
@@ -287,6 +288,59 @@ class DynamicCheckService:
                 raise RouteCheckInputError("Debug Agent cannot change the route, target or original assertions")
         return candidate
 
+    @staticmethod
+    def _dynamic_failure_detail(
+        build: BuildJob,
+        result: dict[str, Any] | None,
+        report: str | None,
+        *,
+        container_logs: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        final_probe = None
+        if isinstance(result, Mapping):
+            final_probe = result.get("final") or result.get("initial")
+        error_type = final_probe.get("error_type") if isinstance(final_probe, Mapping) else None
+        if error_type == "response_too_large":
+            subcode = "PROBE_RESPONSE_TOO_LARGE"
+        elif error_type == "timeout":
+            subcode = "PROBE_TIMEOUT"
+        elif error_type in {"transport_error", "no_endpoint"}:
+            subcode = "SERVICE_UNREACHABLE"
+        else:
+            subcode = "ROUTE_ASSERTION_FAILED"
+
+        detail: dict[str, Any] = {
+            "code": "DYNAMIC_ROUTE_ERROR",
+            "subcode": subcode,
+            "build_id": build.build_id,
+            "source": "dynamic_route_check",
+            "failure_site": FAILURE_SITE_DYNAMIC_CHECK,
+            "recognized": True,
+            "summary": report or "动态路由检查失败",
+        }
+        route_path = (
+            final_probe.get("path")
+            if isinstance(final_probe, Mapping) and isinstance(final_probe.get("path"), str)
+            else build.require_route_snapshot
+        )
+        if isinstance(route_path, str) and route_path:
+            detail["route_path"] = route_path
+        if isinstance(final_probe, Mapping):
+            service_name = final_probe.get("service_name")
+            if isinstance(service_name, str) and service_name:
+                detail["service"] = service_name
+            response = final_probe.get("response")
+            if isinstance(response, Mapping):
+                status_code = response.get("status_code")
+                if isinstance(status_code, int) and not isinstance(status_code, bool):
+                    detail["http_status"] = status_code
+            if isinstance(error_type, str) and error_type:
+                detail["probe_error_type"] = error_type
+            detail["probe_final"] = final_probe
+        if container_logs:
+            detail["log_services"] = list(container_logs.keys())
+        return detail
+
     def _finish(self, build_id: str, passed: bool, result: dict[str, Any], report: str | None,
                 guard: Callable[[], None]) -> BuildJob:
         build = self._build(build_id)
@@ -304,14 +358,7 @@ class DynamicCheckService:
                 maybe_logs = result.get("container_logs")
                 if isinstance(maybe_logs, dict):
                     container_logs = maybe_logs
-            detail = {
-                "build_id": build_id,
-                "source": "dynamic_route_check",
-                "failure_site": FAILURE_SITE_DYNAMIC_CHECK,
-                "recognized": True,
-                "summary": report or "动态路由检查失败",
-                "probe_final": (result or {}).get("final") if isinstance(result, dict) else None,
-            }
+            detail = self._dynamic_failure_detail(build, result, report, container_logs=container_logs)
             logs = failure_logs_payload(source="container_logs", container_logs=container_logs)
             excerpt = None
             if container_logs:
@@ -319,7 +366,6 @@ class DynamicCheckService:
                 for name, body in list(container_logs.items())[:4]:
                     chunks.append(f"[{name}]\n{body}")
                 excerpt = "\n\n".join(chunks)[:8000]
-                detail["log_services"] = list(container_logs.keys())
             build = self.builds.fail(
                 build_id,
                 report or "动态路由检查失败",
@@ -337,7 +383,8 @@ class DynamicCheckService:
         if build.dynamic_status in {"succeeded", "failed"}:
             if build.dynamic_status == "failed" and build.status == BuildStatus.DEPLOYING:
                 guard()
-                build = self.builds.fail(build_id, report or "动态路由检查失败", failure_site=FAILURE_SITE_DYNAMIC_CHECK, error_detail={"failure_site": FAILURE_SITE_DYNAMIC_CHECK, "summary": report or "动态路由检查失败", "recognized": True, "build_id": build_id, "source": "dynamic_route_check"})
+                detail = self._dynamic_failure_detail(build, build.probe_result, report)
+                build = self.builds.fail(build_id, report or "动态路由检查失败", failure_site=FAILURE_SITE_DYNAMIC_CHECK, error_detail=detail)
             self._sync_result(build, guard)
             return build
         if build.status != BuildStatus.DEPLOYING:
@@ -469,7 +516,8 @@ class DynamicCheckService:
                         current = self._build(build.build_id)
                         if current.dynamic_status == "failed" and current.status == BuildStatus.DEPLOYING:
                             tracker.guard()
-                            current = self.builds.fail(build.build_id, current.dynamic_report_text or "动态路由检查失败", failure_site=FAILURE_SITE_DYNAMIC_CHECK, error_detail={"failure_site": FAILURE_SITE_DYNAMIC_CHECK, "summary": current.dynamic_report_text or "动态路由检查失败", "recognized": True, "build_id": build.build_id, "source": "dynamic_route_check"})
+                            detail = self._dynamic_failure_detail(current, current.probe_result, current.dynamic_report_text)
+                            current = self.builds.fail(build.build_id, current.dynamic_report_text or "动态路由检查失败", failure_site=FAILURE_SITE_DYNAMIC_CHECK, error_detail=detail)
                         if current.dynamic_status == "failed":
                             self._sync_result(current, tracker.guard)
                 self.teardown(build.build_id)

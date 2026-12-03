@@ -344,3 +344,45 @@ def test_enrich_sanitizes_unsafe_base_image_metadata():
     assert "base_image" not in enriched
     assert "secret" not in enriched["summary"]
     assert "secret" not in enriched["remediation"]
+
+
+@pytest.mark.parametrize(
+    ("subcode", "expected_category"),
+    [
+        ("ROUTE_ASSERTION_FAILED", "application_runtime_error"),
+        ("PROBE_RESPONSE_TOO_LARGE", "application_runtime_error"),
+        ("SERVICE_UNREACHABLE", "application_runtime_error"),
+        ("PROBE_TIMEOUT", "timeout_error"),
+    ],
+)
+def test_enrich_dynamic_route_error_codes_and_sanitization(subcode: str, expected_category: str):
+    enriched = enrich_error_detail(
+        {
+            "code": "DYNAMIC_ROUTE_ERROR",
+            "subcode": subcode,
+            "route_path": "/NPI_KPI/",
+            "http_status": 501,
+            "probe_error_type": "assertion_failed",
+        }
+    )
+    assert enriched["code"] == "DYNAMIC_ROUTE_ERROR"
+    assert enriched["subcode"] == subcode
+    assert enriched["category"] == expected_category
+    assert enriched["responsible_party"] == "application_developer"
+    assert enriched["recognized"] is True
+    assert enriched["user_action_required"] is True
+    assert enriched["route_path"] == "/NPI_KPI/"
+
+    unsafe = enrich_error_detail(
+        {
+            "code": "DYNAMIC_ROUTE_ERROR",
+            "subcode": "ROUTE_ASSERTION_FAILED",
+            "route_path": "https://evil.example/a?token=secret",
+            "http_status": 9999,
+            "probe_error_type": "injected_raw_text",
+        }
+    )
+    assert "route_path" not in unsafe
+    assert "http_status" not in unsafe
+    assert "probe_error_type" not in unsafe
+    assert "secret" not in unsafe["summary"]

@@ -135,6 +135,30 @@ def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         safe["jenkins_build_number"] = metadata["jenkins_build_number"]
     if "console_line" in metadata and isinstance(metadata["console_line"], int):
         safe["console_line"] = metadata["console_line"]
+
+    if "route_path" in metadata:
+        route_path = metadata["route_path"]
+        if (
+            isinstance(route_path, str)
+            and route_path.startswith("/")
+            and 0 < len(route_path) < 200
+            and "://" not in route_path
+            and "?" not in route_path
+            and "#" not in route_path
+            and not any(ch.isspace() for ch in route_path)
+        ):
+            safe["route_path"] = route_path
+    if "http_status" in metadata:
+        http_status = metadata["http_status"]
+        if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599:
+            safe["http_status"] = http_status
+    if "probe_error_type" in metadata:
+        probe_error_type = metadata["probe_error_type"]
+        if probe_error_type in {
+            "assertion_failed", "response_too_large", "timeout", "transport_error",
+            "no_endpoint", "invalid_response", "invalid_payload", "dependencies_unavailable",
+        }:
+            safe["probe_error_type"] = probe_error_type
     
     # exception_type: 保留类型名（但不信任）
     if "exception_type" in metadata and isinstance(metadata["exception_type"], str):
@@ -211,6 +235,20 @@ def get_safe_summary_from_template(code: str | None, subcode: str | None, metada
             return "构建机网络代理不可达，平台需排查构建环境"
         elif subcode == "REGISTRY_UNREACHABLE":
             return "平台镜像仓库（Harbor）不可达或访问失败，请联系平台排查"
+    elif code == "DYNAMIC_ROUTE_ERROR":
+        route_path = metadata.get("route_path", "")
+        http_status = metadata.get("http_status")
+        path_hint = f"（路径 {route_path}" if route_path else ""
+        status_hint = f"，HTTP {http_status}" if http_status is not None else ""
+        suffix = f"{path_hint}{status_hint}）" if path_hint else (f"（HTTP {http_status}）" if http_status is not None else "")
+        if subcode == "PROBE_RESPONSE_TOO_LARGE":
+            return f"动态路由响应体超出探针校验限制{suffix}"
+        elif subcode == "PROBE_TIMEOUT":
+            return f"动态路由探测超时{suffix}"
+        elif subcode == "SERVICE_UNREACHABLE":
+            return f"动态路由检查时服务不可达{suffix}"
+        elif subcode == "ROUTE_ASSERTION_FAILED":
+            return f"动态路由检查未通过{suffix}"
     
     # 未知或无模板，返回通用中文摘要
     return "构建失败，请联系平台排查"
@@ -274,6 +312,15 @@ def get_safe_remediation_from_template(code: str | None, subcode: str | None, me
             )
         elif subcode == "REGISTRY_UNREACHABLE":
             return "构建机连接平台 Harbor 镜像仓库失败或 TLS 证书校验失败，请联系平台排查 Harbor 服务与构建机证书配置。"
+    elif code == "DYNAMIC_ROUTE_ERROR":
+        if subcode == "PROBE_RESPONSE_TOO_LARGE":
+            return "目标路由已返回响应，但响应体积超过探针字节限制且存在正文/JSON 断言；请缩减响应体积或改用仅校验状态码/头部的路由后重试。"
+        elif subcode == "PROBE_TIMEOUT":
+            return "服务在探针超时时间内未返回目标路由响应；请查看 container_logs 与 dynamic_report_text 排查启动阻塞或接口耗时。"
+        elif subcode == "SERVICE_UNREACHABLE":
+            return "部署后探针无法连接到应用服务端口；请查看 container_logs 确认进程正常启动、监听 0.0.0.0 且与 Compose 端口一致。"
+        elif subcode == "ROUTE_ASSERTION_FAILED":
+            return "目标路由返回状态码或内容未满足探针断言；请在 build_info 中查看 probe_result、dynamic_report_text 与 container_logs 修复后重新构建。"
     
     return "联系平台排查具体原因"
 
@@ -506,6 +553,23 @@ def classify_error(
                 "user_action_required": False,
                 "action_guidance": "请联系平台检查 Harbor 镜像仓库连通性与证书配置",
             }
+    elif error_code == "DYNAMIC_ROUTE_ERROR":
+        if error_subcode == "PROBE_TIMEOUT":
+            return {
+                "category": ErrorCategory.TIMEOUT_ERROR,
+                "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
+                "retryable": False,
+                "user_action_required": True,
+                "action_guidance": "请排查服务启动或目标路由响应超时问题后重新构建",
+            }
+        elif error_subcode in {"PROBE_RESPONSE_TOO_LARGE", "SERVICE_UNREACHABLE", "ROUTE_ASSERTION_FAILED"}:
+            return {
+                "category": ErrorCategory.APPLICATION_RUNTIME_ERROR,
+                "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
+                "retryable": False,
+                "user_action_required": True,
+                "action_guidance": "请查看 probe_result、dynamic_report_text 与容器日志修复应用路由后重新构建",
+            }
     
     # 使用异常类型判断
     if exception is not None:
@@ -688,6 +752,10 @@ def enrich_error_detail(
         ("COMPOSE_CONFIG_ERROR", "BASE_IMAGE_PULL_FAILED"),
         ("INFRASTRUCTURE_ERROR", "BUILDER_PROXY_UNREACHABLE"),
         ("INFRASTRUCTURE_ERROR", "REGISTRY_UNREACHABLE"),
+        ("DYNAMIC_ROUTE_ERROR", "ROUTE_ASSERTION_FAILED"),
+        ("DYNAMIC_ROUTE_ERROR", "PROBE_RESPONSE_TOO_LARGE"),
+        ("DYNAMIC_ROUTE_ERROR", "PROBE_TIMEOUT"),
+        ("DYNAMIC_ROUTE_ERROR", "SERVICE_UNREACHABLE"),
     }
     code = result.get("code")
     subcode = result.get("subcode")
@@ -710,6 +778,7 @@ def enrich_error_detail(
         # 白名单元数据（已通过_sanitize_metadata验证或为合法技术字段）
         "endpoint_variable", "missing_variables", "config_path", "check_scope", "service",
         "build_context_path", "dockerfile_path", "base_image",
+        "route_path", "http_status", "probe_error_type",
         "cause", "location", "jenkins_build_number", "console_line",
         "exception_type",  # 保留但不信任
     }
@@ -717,16 +786,17 @@ def enrich_error_detail(
     # 移除不在白名单的字段（如error, detail等可能含secret）
     result = {k: v for k, v in result.items() if k in safe_fields}
     
-    # 对missing_variables与base_image做深层白名单过滤（删除value或非法查询参数）
+    # 对missing_variables与白名单上下文元数据做深层过滤（删除value或非法输入）
     if "missing_variables" in result:
         result = dict(result)  # 确保是可变dict
         result["missing_variables"] = _sanitize_metadata({"missing_variables": result["missing_variables"]}).get("missing_variables", [])
-    if "base_image" in result:
-        result = dict(result)
-        sanitized_image = _sanitize_metadata({"base_image": result["base_image"]}).get("base_image")
-        if sanitized_image:
-            result["base_image"] = sanitized_image
-        else:
-            result.pop("base_image", None)
+    for field in ("base_image", "route_path", "http_status", "probe_error_type"):
+        if field in result:
+            result = dict(result)
+            sanitized_value = _sanitize_metadata({field: result[field]}).get(field)
+            if sanitized_value is not None:
+                result[field] = sanitized_value
+            else:
+                result.pop(field, None)
     
     return result
