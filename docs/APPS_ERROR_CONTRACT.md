@@ -52,6 +52,7 @@ def render_failure(build: dict) -> dict:
 | `action_guidance` | 下一步动作说明 |
 | `service` / `config_path` | 相关服务与 Compose 路径（若有） |
 | `build_context_path` / `dockerfile_path` | 缺失路径（若有） |
+| `base_image` | 拉取失败的镜像引用（若有） |
 | `missing_variables` | 仅 `MISSING_ENVIRONMENT_VARIABLES` |
 | `failure_site` / `stage` / `jenkins_build_number` / `cause` / `location` | 现场上下文（若有） |
 
@@ -66,6 +67,9 @@ def render_failure(build: dict) -> dict:
 | `COMPOSE_CONFIG_ERROR` | `UNSUPPORTED_GIT_BIND_MOUNT` | application_developer | 是 | 改为 Dockerfile `COPY` 或命名卷 |
 | `COMPOSE_CONFIG_ERROR` | `MISSING_BUILD_CONTEXT` | application_developer | 是 | 修正 `build.context` 或补齐目录；展示 `raw_log_excerpt` |
 | `COMPOSE_CONFIG_ERROR` | `MISSING_DOCKERFILE` | application_developer | 是 | 修正 `build.dockerfile` 或补齐文件 |
+| `COMPOSE_CONFIG_ERROR` | `BASE_IMAGE_PULL_FAILED` | application_developer | 是 | 提示改用平台 Harbor `boot-images` 基础镜像或修正镜像标签 |
+| `INFRASTRUCTURE_ERROR` | `BUILDER_PROXY_UNREACHABLE` | platform | 否 | 提示平台构建机网络代理不可达，联系平台排查；若有外部基础镜像也可改用 Harbor |
+| `INFRASTRUCTURE_ERROR` | `REGISTRY_UNREACHABLE` | platform | 否 | 提示平台镜像仓库访问或证书异常，联系平台排查 |
 
 只有 `MISSING_ENVIRONMENT_VARIABLES` 应驱动环境变量表单。不要把 warnings 或未知错误映射到该表单。
 
@@ -110,7 +114,7 @@ def render_failure(build: dict) -> dict:
 
 ## 6. `validation_warnings`
 
-非阻断提示（例如外部业务依赖检测）。可与后续真正失败同时存在。客户端必须先看 `status` / `error`，不要把 warnings 当失败原因。
+非阻断提示（例如外部业务依赖检测 `EXTERNAL_DEPENDENCY_DETECTED`、workspace Dockerfile 引用外部基础镜像 `EXTERNAL_BASE_IMAGE_DETECTED`）。可与后续真正失败同时存在。客户端必须先看 `status` / `error`，不要把 warnings 当失败原因。
 
 ---
 

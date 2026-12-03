@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1238,3 +1240,200 @@ def test_definitively_rejected_trigger_does_not_block_cleanup(monkeypatch):
     assert harness.runtime.start_build(build.build_id, "worker")["status"] == "failed"
     assert not harness.container.repository.get_build_resources(build.build_id).jenkins_trigger_pending
     assert harness.container.build_resources.request_cleanup(build.build_id)[1] == 202
+
+
+def test_sync_base_images_preserves_existing_synced_mirror_on_failure() -> None:
+    registry = FakeRegistry()
+    harness = make_harness(registry=registry)
+    catalog_sources = sorted(
+        {source for component in harness.container.catalog.components.values() for source in component["images"]}
+    )
+    failing_existing = catalog_sources[0]
+    failing_fresh = catalog_sources[1]
+    existing_digest = "sha256:" + "d" * 64
+    existing_synced_at = utc_now() - timedelta(days=1)
+    harness.container.repository.save_base_image(
+        BaseImage(
+            source_image=failing_existing,
+            harbor_reference=f"harbor.example/boot-images/{failing_existing}",
+            digest=existing_digest,
+            status="synced",
+            synced_at=existing_synced_at,
+        )
+    )
+
+    from orchestrator.registry import RegistrySyncError
+
+    def selective_sync(source: str) -> BaseImage:
+        if source in {failing_existing, failing_fresh}:
+            raise RegistrySyncError("Temporary upstream failure")
+        return FakeRegistry.sync(registry, source)
+
+    registry.sync = selective_sync  # type: ignore[method-assign]
+
+    result = harness.runtime.sync_base_images(task_id="refresh-task")
+
+    assert result["failed"] == 2
+    assert result["synced"] == len(catalog_sources) - 2
+    preserved = harness.container.repository.get_base_image(failing_existing)
+    assert preserved is not None
+    assert preserved.status == "synced"
+    assert preserved.harbor_reference == f"harbor.example/boot-images/{failing_existing}"
+    assert preserved.digest == existing_digest
+    assert preserved.error is None
+    assert preserved.last_sync_error == "Base image synchronization failed"
+    failed_fresh = harness.container.repository.get_base_image(failing_fresh)
+    assert failed_fresh is not None
+    assert failed_fresh.status == "failed"
+    assert failed_fresh.harbor_reference == ""
+    assert failed_fresh.error == "Base image synchronization failed"
+
+
+def test_workspace_dockerfile_external_base_image_emits_non_blocking_warning(tmp_path: Path) -> None:
+    jenkins = FakeJenkins([JenkinsQueueItem("https://jenkins.example/queue/item/99/", 99, build_number=99)])
+    settings = Settings(
+        environment="test",
+        storage_backend="memory",
+        task_dispatcher="memory",
+        harbor_url="https://harbor.example/",
+        workspace_root=tmp_path / "ws",
+        workspace_download_base_url="http://api.example/ws",
+        celery_poll_interval_seconds=7,
+    )
+    container = create_container(settings)
+    gitlab = FakeGitLab("f" * 40)
+    container.applications.gitlab = gitlab
+    workspace_compose = {
+        "version": "3.9",
+        "x-orchestrator-build-source": "workspace",
+        "services": {
+            "api": {
+                "build": {"context": ".", "dockerfile": "Dockerfile"},
+                "image": "harbor.example/apps/ws-demo:source",
+                "ports": ["18080:8080"],
+            }
+        },
+    }
+    container.applications.create_app(
+        UserAppCreate(
+            appid="ws-demo",
+            name="Workspace Demo",
+            repository_url="https://git.example/ws-demo.git",
+            git_ref="main",
+            compose=workspace_compose,
+            require_route="/ready",
+        )
+    )
+    app_record = container.applications.get_record("ws-demo")
+    submission = container.route_checks.create_or_reuse(app_record, gitlab.commit_sha)
+    container.repository.update_route_check(
+        submission.check_id,
+        {
+            "static_status": "succeeded",
+            "static_check_passed": True,
+            "probe_payload": {
+                "protocol": "http",
+                "path": "/ready",
+                "method": "GET",
+                "query_params": {},
+                "body": None,
+                "assertions": {"expected_status_list": [200]},
+            },
+        },
+    )
+    container.workspace.upload(
+        "ws-demo",
+        [
+            (
+                "Dockerfile",
+                BytesIO(
+                    b"FROM python:3.11-slim AS builder\n"
+                    b"FROM harbor.example/boot-images/python:3.11.11-slim-bookworm\n"
+                    b"FROM builder AS stage2\n"
+                    b"FROM scratch\n"
+                ),
+            )
+        ],
+    )
+    runtime = WorkerRuntime(
+        settings,
+        repository=container.repository,
+        build_service=container.builds,
+        catalog=container.catalog,
+        jenkins=jenkins,
+        gitlab=gitlab,
+        route_checks=container.route_checks,
+        dynamic_checks=FakeDynamicChecks(container),
+        start_scheduler=lambda _build_id: None,
+        poll_scheduler=lambda _build_id, _attempt, _countdown: None,
+    )
+    build = container.builds.queue_build("ws-demo", BuildCreate())
+
+    result = runtime.start_build(build.build_id, "ws-worker")
+
+    assert result["status"] == "building"
+    stored = container.repository.get_build(build.build_id)
+    assert stored is not None
+    warnings = stored.validation_warnings or []
+    base_warnings = [w for w in warnings if w.get("code") == "EXTERNAL_BASE_IMAGE_DETECTED"]
+    assert len(base_warnings) == 1
+    assert base_warnings[0]["blocking"] is False
+    assert base_warnings[0]["service"] == "api"
+    assert base_warnings[0]["base_image"] == "python:3.11-slim"
+
+
+@pytest.mark.parametrize(
+    ("log_text", "expected_code", "expected_subcode", "expected_user_action"),
+    [
+        (
+            '#2 [internal] load metadata for docker.io/library/python:3.11-slim\n'
+            '>> L73: #2 ERROR: failed to do request: Head "https://docker.m.daocloud.io/v2/library/python/manifests/3.11-slim?***": '
+            'proxyconnect tcp: dial tcp 10.32.12.110:7890: connect: connection refused\n'
+            '13 | >>> FROM python:3.11-slim\n',
+            "INFRASTRUCTURE_ERROR",
+            "BUILDER_PROXY_UNREACHABLE",
+            False,
+        ),
+        (
+            '#2 [internal] load metadata for docker.io/library/python:3.11-slim\n'
+            '>> L73: #2 ERROR: failed to authorize: failed to fetch anonymous token: *** "https://m.daocloud.io/auth/token?***": '
+            'dial tcp 139.224.10.160:443: connect: connection refused\n'
+            '13 | >>> FROM python:3.11-slim\n',
+            "COMPOSE_CONFIG_ERROR",
+            "BASE_IMAGE_PULL_FAILED",
+            True,
+        ),
+        (
+            '#2 [internal] load metadata for harbor.example/boot-images/python:3.11.11-slim-bookworm\n'
+            '>> L73: #2 ERROR: failed to do request: Head "https://harbor.example/v2/boot-images/python/manifests/3.11.11-slim-bookworm": '
+            'x509: certificate signed by unknown authority\n',
+            "INFRASTRUCTURE_ERROR",
+            "REGISTRY_UNREACHABLE",
+            False,
+        ),
+    ],
+)
+def test_worker_poll_enriches_proxy_and_pull_jenkins_failures(
+    log_text: str,
+    expected_code: str,
+    expected_subcode: str,
+    expected_user_action: bool,
+) -> None:
+    jenkins = FakeJenkins(
+        [JenkinsQueueItem("https://jenkins.example/queue/item/51/", 51, build_number=51)],
+        build=JenkinsBuild(51, False, "FAILURE"),
+        console_log=log_text,
+    )
+    harness = make_harness(jenkins=jenkins)
+    build = queue_build(harness)
+
+    assert harness.runtime.start_build(build.build_id, "start")["status"] == "building"
+    assert harness.runtime.poll_build(build.build_id, 0, "poll")["status"] == "failed"
+    failed = harness.container.repository.get_build(build.build_id)
+    assert failed is not None
+    assert failed.error_detail is not None
+    assert failed.error_detail["code"] == expected_code
+    assert failed.error_detail["subcode"] == expected_subcode
+    assert failed.error_detail["recognized"] is True
+    assert failed.error_detail["user_action_required"] is expected_user_action
+    assert "harbor_registry" not in failed.error_detail

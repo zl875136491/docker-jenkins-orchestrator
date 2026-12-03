@@ -265,3 +265,82 @@ def test_classify_docker_error_non_deploy_is_also_unknown():
     assert result["retryable"] is False
     # 未知错误不要求用户操作（新安全要求）
     assert result["user_action_required"] is False
+
+
+def test_enrich_infers_builder_proxy_unreachable_from_proxyconnect_log():
+    raw = (
+        '#2 [internal] load metadata for docker.io/library/python:3.11-slim\n'
+        '>> L73: #2 ERROR: failed to do request: Head "https://docker.m.daocloud.io/v2/library/python/manifests/3.11-slim?***": '
+        'proxyconnect tcp: dial tcp 10.32.12.110:7890: connect: connection refused\n'
+        '13 | >>> FROM python:3.11-slim\n'
+    )
+    enriched = enrich_error_detail(
+        {"failure_site": "jenkins", "stage": "Build And Push", "harbor_registry": "harbor.1oa.com.cn"},
+        evidence_texts=[raw],
+    )
+    assert enriched["code"] == "INFRASTRUCTURE_ERROR"
+    assert enriched["subcode"] == "BUILDER_PROXY_UNREACHABLE"
+    assert enriched["category"] == "infrastructure_error"
+    assert enriched["responsible_party"] == "platform"
+    assert enriched["user_action_required"] is False
+    assert enriched["recognized"] is True
+    assert enriched["base_image"] == "python:3.11-slim"
+    assert "harbor_registry" not in enriched
+    assert "10.32.12.110" not in enriched["summary"]
+    assert "10.32.12.110" not in enriched["remediation"]
+
+
+def test_enrich_infers_base_image_pull_failed_for_external_registry():
+    raw = (
+        '#2 [internal] load metadata for docker.io/library/python:3.11-slim\n'
+        '>> L73: #2 ERROR: failed to authorize: failed to fetch anonymous token: *** "https://m.daocloud.io/auth/token?***": '
+        'dial tcp 139.224.10.160:443: connect: connection refused\n'
+        '13 | >>> FROM python:3.11-slim\n'
+        'ERROR: failed to build: failed to solve: python:3.11-slim: failed to resolve source metadata for docker.io/library/python:3.11-slim:\n'
+    )
+    enriched = enrich_error_detail(
+        {"failure_site": "jenkins", "stage": "Build And Push", "harbor_registry": "harbor.1oa.com.cn"},
+        evidence_texts=[raw],
+    )
+    assert enriched["code"] == "COMPOSE_CONFIG_ERROR"
+    assert enriched["subcode"] == "BASE_IMAGE_PULL_FAILED"
+    assert enriched["category"] == "configuration_error"
+    assert enriched["responsible_party"] == "application_developer"
+    assert enriched["user_action_required"] is True
+    assert enriched["recognized"] is True
+    assert enriched["base_image"] == "python:3.11-slim"
+    assert "harbor_registry" not in enriched
+    assert "139.224.10.160" not in enriched["summary"]
+    assert "boot-images" in enriched["remediation"]
+
+
+def test_enrich_infers_registry_unreachable_for_harbor_host():
+    raw = (
+        '#2 [internal] load metadata for harbor.1oa.com.cn/boot-images/python:3.11.11-slim-bookworm\n'
+        '>> L73: #2 ERROR: failed to do request: Head "https://harbor.1oa.com.cn/v2/boot-images/python/manifests/3.11.11-slim-bookworm": '
+        'tls: failed to verify certificate: x509: certificate signed by unknown authority\n'
+    )
+    enriched = enrich_error_detail(
+        {"failure_site": "jenkins", "harbor_registry": "harbor.1oa.com.cn"},
+        evidence_texts=[raw],
+    )
+    assert enriched["code"] == "INFRASTRUCTURE_ERROR"
+    assert enriched["subcode"] == "REGISTRY_UNREACHABLE"
+    assert enriched["category"] == "infrastructure_error"
+    assert enriched["responsible_party"] == "platform"
+    assert enriched["user_action_required"] is False
+    assert enriched["recognized"] is True
+    assert "harbor_registry" not in enriched
+
+
+def test_enrich_sanitizes_unsafe_base_image_metadata():
+    enriched = enrich_error_detail(
+        {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "BASE_IMAGE_PULL_FAILED",
+            "base_image": "https://user:secret@evil.example/python?token=abc",
+        }
+    )
+    assert "base_image" not in enriched
+    assert "secret" not in enriched["summary"]
+    assert "secret" not in enriched["remediation"]

@@ -7,14 +7,17 @@ daemon connection until a synchronisation is requested in production.
 
 from __future__ import annotations
 
+from base64 import b64encode
 import json
+from pathlib import Path
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from orchestrator.adapters import AdapterError
+from orchestrator.gitlab import UrllibHttpTransport
 from orchestrator.models import BaseImage, utc_now
 
 
@@ -56,13 +59,29 @@ class DockerRegistrySynchronizer:
         *,
         docker_client: Any | None = None,
         client_factory: Callable[[str | None], Any] | None = None,
+        harbor_ca_file: str | Path | None = None,
+        harbor_probe: Callable[[ImageReference], str | bool | None] | None = None,
+        harbor_transport: Any | None = None,
+        enable_harbor_probe: bool = False,
+        timeout_seconds: float = 30.0,
     ) -> None:
         self.registry = self._registry_host(harbor_url)
+        raw = harbor_url.strip().rstrip("/")
+        parsed = urlparse(raw) if "://" in raw else None
+        scheme = parsed.scheme if parsed is not None and parsed.scheme in {"http", "https"} else "https"
+        self._base_url = f"{scheme}://{self.registry}"
         self.username = username
         self._password = password
         self.project = self._project_name(project)
         self._docker_client = docker_client
         self._client_factory = client_factory or self._create_client
+        self._harbor_ca_file = str(harbor_ca_file) if isinstance(harbor_ca_file, (str, Path)) and str(harbor_ca_file) else None
+        self._harbor_probe = harbor_probe
+        self._harbor_transport = harbor_transport
+        self._enable_harbor_probe = enable_harbor_probe or harbor_transport is not None
+        self._timeout_seconds = (
+            float(timeout_seconds) if isinstance(timeout_seconds, (int, float)) and timeout_seconds > 0 else 30.0
+        )
 
         if (username is None) != (password is None):
             raise ValueError("Harbor credentials require both a username and password")
@@ -77,12 +96,21 @@ class DockerRegistrySynchronizer:
 
         if not settings.harbor_url:
             raise ValueError("Harbor URL is required for base-image synchronization")
+        ca_file = getattr(settings, "harbor_ca_file", None)
+        if not isinstance(ca_file, (str, Path)):
+            ca_file = None
+        timeout_seconds = getattr(settings, "external_request_timeout_seconds", 30.0)
+        if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
+            timeout_seconds = 30.0
         return cls(
             settings.harbor_url,
             settings.harbor_user,
             settings.harbor_password,
             settings.harbor_boot_images_project,
             docker_client=docker_client,
+            harbor_ca_file=ca_file,
+            enable_harbor_probe=True,
+            timeout_seconds=float(timeout_seconds),
         )
 
     def __repr__(self) -> str:
@@ -114,10 +142,21 @@ class DockerRegistrySynchronizer:
             source.tag,
         )
 
+        client: Any | None = None
+        image: Any | None = None
         try:
             client = self._client()
             self._login(client)
             image = client.images.pull(source_image)
+        except Exception as pull_exc:
+            recovered = self._recover_existing_mirror(client, source_image, target)
+            if recovered is not None:
+                return recovered
+            if isinstance(pull_exc, RegistrySyncError):
+                raise
+            raise RegistrySyncError("Unable to synchronize base image with Harbor") from pull_exc
+
+        try:
             tagged = image.tag(target.repository, tag=target.tag)
             if tagged is False:
                 raise RegistrySyncError("Docker could not tag the base image")
@@ -135,6 +174,92 @@ class DockerRegistrySynchronizer:
             raise
         except Exception as exc:
             raise RegistrySyncError("Unable to synchronize base image with Harbor") from exc
+
+    def _recover_existing_mirror(
+        self,
+        client: Any | None,
+        source_image: str,
+        target: ImageReference,
+    ) -> BaseImage | None:
+        exists, digest = self._probe_harbor_artifact(target)
+        if exists:
+            return BaseImage(
+                source_image=source_image,
+                harbor_reference=target.value,
+                digest=digest,
+                status="synced",
+                synced_at=utc_now(),
+            )
+        if client is not None:
+            images = getattr(client, "images", None)
+            getter = getattr(images, "get", None)
+            if callable(getter):
+                try:
+                    local_image = getter(source_image)
+                    if local_image is not None and local_image.tag(target.repository, tag=target.tag) is not False:
+                        pushed_digest = self._push(client, target)
+                        if pushed_digest is None:
+                            pushed_digest = self._image_digest(local_image, target.repository)
+                        return BaseImage(
+                            source_image=source_image,
+                            harbor_reference=target.value,
+                            digest=pushed_digest,
+                            status="synced",
+                            synced_at=utc_now(),
+                        )
+                except Exception:
+                    return None
+        return None
+
+    def _probe_harbor_artifact(self, target: ImageReference) -> tuple[bool, str | None]:
+        if self._harbor_probe is not None:
+            try:
+                result = self._harbor_probe(target)
+            except Exception:
+                return False, None
+            if isinstance(result, str):
+                if _DIGEST_PATTERN.fullmatch(result):
+                    return True, result
+                return bool(result), None
+            return (result is True), None
+
+        if not self._enable_harbor_probe:
+            return False, None
+
+        prefix = f"{self.registry}/{self.project}/"
+        if not target.repository.startswith(prefix):
+            return False, None
+        repo_name = target.repository[len(prefix):]
+        path = (
+            f"/api/v2.0/projects/{quote(self.project, safe='')}"
+            f"/repositories/{quote(quote(repo_name, safe=''), safe='')}"
+            f"/artifacts/{quote(target.tag, safe='')}"
+        )
+        headers = {"Accept": "application/json"}
+        if self.username is not None and self._password is not None:
+            credentials = f"{self.username}:{self._password}".encode("utf-8")
+            headers["Authorization"] = "Basic " + b64encode(credentials).decode("ascii")
+        try:
+            transport = self._harbor_transport
+            if transport is None:
+                transport = UrllibHttpTransport(
+                    self._timeout_seconds,
+                    ca_file=self._harbor_ca_file,
+                    persist_cookies=False,
+                )
+            response = transport.request("GET", f"{self._base_url}{path}", headers=headers)
+        except Exception:
+            return False, None
+        if getattr(response, "status_code", None) != 200:
+            return False, None
+        try:
+            payload = response.json()
+        except Exception:
+            return True, None
+        digest = payload.get("digest") if isinstance(payload, Mapping) else None
+        if isinstance(digest, str) and _DIGEST_PATTERN.fullmatch(digest):
+            return True, digest
+        return True, None
 
     # A verb that reads naturally at Celery-task call sites.
     synchronize = sync

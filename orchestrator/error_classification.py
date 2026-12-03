@@ -107,12 +107,25 @@ def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
             if safe_vars:
                 safe["missing_variables"] = safe_vars
     
-    # config_path / build paths: 只保留相对路径形态（不含凭据）
+    # config_path / build paths / base_image: 只保留相对路径或镜像引用形态（不含凭据或查询参数）
     for field in ("config_path", "build_context_path", "dockerfile_path"):
         if field in metadata:
             path = metadata[field]
             if isinstance(path, str) and 0 < len(path) < 200 and "://" not in path and "@" not in path:
                 safe[field] = path
+
+    if "base_image" in metadata:
+        base_image = metadata["base_image"]
+        if (
+            isinstance(base_image, str)
+            and 0 < len(base_image) < 200
+            and "://" not in base_image
+            and "?" not in base_image
+            and "#" not in base_image
+            and not any(ch.isspace() for ch in base_image)
+            and re.fullmatch(r"[A-Za-z0-9._:/-]+(?:@sha256:[a-fA-F0-9]{64})?", base_image)
+        ):
+            safe["base_image"] = base_image
     
     # check_scope, failure_site, stage, source: 保留已有上下文字段
     for field in ("check_scope", "failure_site", "stage", "source", "service", "cause", "location"):
@@ -188,6 +201,16 @@ def get_safe_summary_from_template(code: str | None, subcode: str | None, metada
             if service:
                 return f"服务 {service} 的 Dockerfile 不存在"
             return "Compose 声明的 Dockerfile 在源码中不存在"
+        elif subcode == "BASE_IMAGE_PULL_FAILED":
+            base_image = metadata.get("base_image", "")
+            if base_image:
+                return f"基础镜像拉取失败：{base_image}"
+            return "Dockerfile 声明的基础镜像拉取失败"
+    elif code == "INFRASTRUCTURE_ERROR":
+        if subcode == "BUILDER_PROXY_UNREACHABLE":
+            return "构建机网络代理不可达，平台需排查构建环境"
+        elif subcode == "REGISTRY_UNREACHABLE":
+            return "平台镜像仓库（Harbor）不可达或访问失败，请联系平台排查"
     
     # 未知或无模板，返回通用中文摘要
     return "构建失败，请联系平台排查"
@@ -234,6 +257,23 @@ def get_safe_remediation_from_template(code: str | None, subcode: str | None, me
             target = f"服务 {service} 的 build.dockerfile" if service else "build.dockerfile"
             hint = f"（当前为 {path}）" if path else ""
             return f"请确认 {target}{hint} 相对 build.context 真实存在，并注意文件名大小写。"
+        elif subcode == "BASE_IMAGE_PULL_FAILED":
+            base_image = metadata.get("base_image", "")
+            image_hint = f" {base_image}" if base_image else ""
+            return (
+                f"无法从外部仓库拉取基础镜像{image_hint}（可能因镜像标签不存在、需认证、或外网加速源不可用）。"
+                "请在 Dockerfile 中改用平台 Harbor boot-images 基础镜像（可通过 base_image_list 接口查询已同步标签）后重新构建。"
+            )
+    elif code == "INFRASTRUCTURE_ERROR":
+        if subcode == "BUILDER_PROXY_UNREACHABLE":
+            base_image = metadata.get("base_image", "")
+            image_hint = f"（当前拉取镜像：{base_image}）" if base_image else ""
+            return (
+                f"构建机连接网络代理失败{image_hint}，请联系平台检查构建机 Docker 代理配置与代理服务状态。"
+                "若 Dockerfile 引用了外部基础镜像，也建议改用平台 Harbor boot-images 镜像。"
+            )
+        elif subcode == "REGISTRY_UNREACHABLE":
+            return "构建机连接平台 Harbor 镜像仓库失败或 TLS 证书校验失败，请联系平台排查 Harbor 服务与构建机证书配置。"
     
     return "联系平台排查具体原因"
 
@@ -246,9 +286,71 @@ _DOCKERFILE_MISSING_RE = re.compile(
     r"service\s+(?P<service>[A-Za-z0-9._-]+)\s+Dockerfile does not exist:\s*(?P<path>\./[^\s\"']+|/[^\s\"']+|[A-Za-z0-9._/-]+)",
     re.IGNORECASE,
 )
+_PROXY_CONNECT_RE = re.compile(
+    r"proxyconnect\s+tcp:|unable\s+to\s+tunnel\s+through\s+proxy|received\s+http\s+code\s+\d{3}\s+from\s+proxy",
+    re.IGNORECASE,
+)
+_REGISTRY_PULL_ERROR_RE = re.compile(
+    r"failed\s+to\s+resolve\s+source\s+metadata\s+for\s+|"
+    r"load\s+metadata\s+for\s+\S+[\r\n]+[^\r\n]*ERROR:|"
+    r"failed\s+to\s+fetch\s+anonymous\s+token|"
+    r"failed\s+to\s+do\s+request:\s*(?:Head|Get|Post)\s+\"https?://[^\"\s]+/v2/|"
+    r"(?:Head|Get|Post)\s+\"https?://[^\"\s]+/v2/[^\"]*\"|"
+    r"pull\s+access\s+denied\s+for\s+|"
+    r"manifest\s+for\s+\S+\s+not\s+found|"
+    r"manifest\s+unknown|"
+    r"error\s+pulling\s+image\s+configuration|"
+    r"toomanyrequests",
+    re.IGNORECASE,
+)
+_DOCKERFILE_SNIPPET_FROM_RE = re.compile(
+    r"^\s*\d+\s*\|\s*>>>\s*FROM\s+(?:--platform=\S+\s+)?(?P<image>[A-Za-z0-9._:/-]+(?:@sha256:[a-fA-F0-9]{64})?)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_METADATA_IMAGE_RE = re.compile(
+    r"(?:failed\s+to\s+resolve\s+source\s+metadata\s+for|load\s+metadata\s+for|pull\s+access\s+denied\s+for|manifest\s+for)\s+(?P<image>[A-Za-z0-9._:/-]+(?:@sha256:[a-fA-F0-9]{64})?)",
+    re.IGNORECASE,
+)
+_REGISTRY_URL_HOST_RE = re.compile(
+    r"\"https?://(?P<host>[A-Za-z0-9._-]+(?::\d+)?)/(?:v2|auth/token|service/token)",
+    re.IGNORECASE,
+)
 
 
-def infer_error_from_evidence(*texts: str | None) -> dict[str, Any] | None:
+def _extract_failed_base_image(blob: str) -> str | None:
+    snippet_match = _DOCKERFILE_SNIPPET_FROM_RE.search(blob)
+    if snippet_match:
+        candidate = snippet_match.group("image").rstrip(":")
+        if candidate and candidate.lower() != "scratch":
+            return candidate
+    meta_match = _METADATA_IMAGE_RE.search(blob)
+    if meta_match:
+        candidate = meta_match.group("image").rstrip(":")
+        if candidate and candidate.lower() != "scratch":
+            return candidate
+    return None
+
+
+def _matches_harbor_host(blob: str, harbor_registry: str | None, base_image: str | None) -> bool:
+    hosts_to_match: set[str] = set()
+    if isinstance(harbor_registry, str) and harbor_registry.strip():
+        normalized = harbor_registry.strip().lower()
+        hosts_to_match.add(normalized)
+        hosts_to_match.add(normalized.split(":", 1)[0])
+    if not hosts_to_match:
+        return False
+    if isinstance(base_image, str) and "/" in base_image:
+        first_segment = base_image.split("/", 1)[0].lower()
+        if first_segment in hosts_to_match or first_segment.split(":", 1)[0] in hosts_to_match:
+            return True
+    for match in _REGISTRY_URL_HOST_RE.finditer(blob):
+        host = match.group("host").lower()
+        if host in hosts_to_match or host.split(":", 1)[0] in hosts_to_match:
+            return True
+    return False
+
+
+def infer_error_from_evidence(*texts: str | None, harbor_registry: str | None = None) -> dict[str, Any] | None:
     """从 Jenkins/控制台证据推断高置信的稳定 code/subcode（不含 secret 地址类字段）。"""
 
     blob = "\n".join(text for text in texts if isinstance(text, str) and text.strip())
@@ -276,6 +378,29 @@ def infer_error_from_evidence(*texts: str | None) -> dict[str, Any] | None:
             "config_path": f"services.{service}.build.dockerfile",
             "dockerfile_path": path,
         }
+    base_image = _extract_failed_base_image(blob)
+    if _PROXY_CONNECT_RE.search(blob):
+        inferred: dict[str, Any] = {
+            "code": "INFRASTRUCTURE_ERROR",
+            "subcode": "BUILDER_PROXY_UNREACHABLE",
+        }
+        if base_image:
+            inferred["base_image"] = base_image
+        return inferred
+    if _REGISTRY_PULL_ERROR_RE.search(blob):
+        if _matches_harbor_host(blob, harbor_registry, base_image):
+            inferred = {
+                "code": "INFRASTRUCTURE_ERROR",
+                "subcode": "REGISTRY_UNREACHABLE",
+            }
+        else:
+            inferred = {
+                "code": "COMPOSE_CONFIG_ERROR",
+                "subcode": "BASE_IMAGE_PULL_FAILED",
+            }
+        if base_image:
+            inferred["base_image"] = base_image
+        return inferred
     return None
 
 
@@ -355,6 +480,31 @@ def classify_error(
                 "retryable": False,
                 "user_action_required": True,
                 "action_guidance": "修正 Compose build.dockerfile 路径或补齐 Dockerfile 后重新构建",
+            }
+        elif error_subcode == "BASE_IMAGE_PULL_FAILED":
+            return {
+                "category": ErrorCategory.CONFIGURATION_ERROR,
+                "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
+                "retryable": False,
+                "user_action_required": True,
+                "action_guidance": "请检查 Dockerfile 基础镜像标签，建议改用平台 Harbor boot-images 镜像后重新构建",
+            }
+    elif error_code == "INFRASTRUCTURE_ERROR":
+        if error_subcode == "BUILDER_PROXY_UNREACHABLE":
+            return {
+                "category": ErrorCategory.INFRASTRUCTURE_ERROR,
+                "responsible_party": ResponsibleParty.PLATFORM,
+                "retryable": False,
+                "user_action_required": False,
+                "action_guidance": "请联系平台检查构建机代理配置或代理服务状态",
+            }
+        elif error_subcode == "REGISTRY_UNREACHABLE":
+            return {
+                "category": ErrorCategory.INFRASTRUCTURE_ERROR,
+                "responsible_party": ResponsibleParty.PLATFORM,
+                "retryable": False,
+                "user_action_required": False,
+                "action_guidance": "请联系平台检查 Harbor 镜像仓库连通性与证书配置",
             }
     
     # 使用异常类型判断
@@ -449,6 +599,7 @@ def enrich_error_detail(
     # 不能提前返回：即使已有分类字段，也必须安全规范化summary/remediation
     # 已有的category/responsible_party可能来自不可信源，summary也可能含secret
 
+    harbor_registry = error_detail.get("harbor_registry") if isinstance(error_detail.get("harbor_registry"), str) else None
     code = error_detail.get("code")
     subcode = error_detail.get("subcode")
     needs_inference = (not code or code == "UNKNOWN_CODE") or (not subcode or subcode == "UNKNOWN_SUBCODE")
@@ -460,6 +611,7 @@ def enrich_error_detail(
             error_detail.get("location"),
             *(evidence_texts or ()),
             str(exception) if exception is not None else None,
+            harbor_registry=harbor_registry,
         )
         if inferred:
             error_detail = {**error_detail, **inferred}
@@ -533,6 +685,9 @@ def enrich_error_detail(
         ("COMPOSE_CONFIG_ERROR", "UNSUPPORTED_GIT_BIND_MOUNT"),
         ("COMPOSE_CONFIG_ERROR", "MISSING_BUILD_CONTEXT"),
         ("COMPOSE_CONFIG_ERROR", "MISSING_DOCKERFILE"),
+        ("COMPOSE_CONFIG_ERROR", "BASE_IMAGE_PULL_FAILED"),
+        ("INFRASTRUCTURE_ERROR", "BUILDER_PROXY_UNREACHABLE"),
+        ("INFRASTRUCTURE_ERROR", "REGISTRY_UNREACHABLE"),
     }
     code = result.get("code")
     subcode = result.get("subcode")
@@ -554,7 +709,7 @@ def enrich_error_detail(
         "failure_site", "build_id", "stage", "source",
         # 白名单元数据（已通过_sanitize_metadata验证或为合法技术字段）
         "endpoint_variable", "missing_variables", "config_path", "check_scope", "service",
-        "build_context_path", "dockerfile_path",
+        "build_context_path", "dockerfile_path", "base_image",
         "cause", "location", "jenkins_build_number", "console_line",
         "exception_type",  # 保留但不信任
     }
@@ -562,9 +717,16 @@ def enrich_error_detail(
     # 移除不在白名单的字段（如error, detail等可能含secret）
     result = {k: v for k, v in result.items() if k in safe_fields}
     
-    # 对missing_variables做深层白名单过滤（删除value等未知字段）
+    # 对missing_variables与base_image做深层白名单过滤（删除value或非法查询参数）
     if "missing_variables" in result:
         result = dict(result)  # 确保是可变dict
         result["missing_variables"] = _sanitize_metadata({"missing_variables": result["missing_variables"]}).get("missing_variables", [])
+    if "base_image" in result:
+        result = dict(result)
+        sanitized_image = _sanitize_metadata({"base_image": result["base_image"]}).get("base_image")
+        if sanitized_image:
+            result["base_image"] = sanitized_image
+        else:
+            result.pop("base_image", None)
     
     return result

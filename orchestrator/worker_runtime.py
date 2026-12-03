@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -45,7 +46,7 @@ from orchestrator.naming import NamingError, external_namespace, is_docker_repos
 from orchestrator.registry import DockerRegistrySynchronizer, RegistrySyncError
 from orchestrator.services import BuildInputError, BuildService, NotFoundError
 from orchestrator.templates import TemplateCatalog, TemplateError
-from orchestrator.workspaces import WorkspaceStore
+from orchestrator.workspaces import WorkspaceError, WorkspaceStore
 from orchestrator.compose_validator import ComposeEnvironmentValidator, format_validation_error
 from orchestrator.build_resources import build_lease, ResourceConflict
 
@@ -277,18 +278,16 @@ class WorkerRuntime:
                 
                 runtime_compose = self._resolve_application_environment(runtime_compose, application_environment)
                 self._validate_source_compose(runtime_compose)
+                warnings: list[dict[str, Any]] = []
                 if self._isolated(build):
                     try:
-                        warnings = self._docker_validation_adapter().validate_build_compose(
+                        docker_warnings = self._docker_validation_adapter().validate_build_compose(
                             runtime_compose,
                             environment=application_environment,
                         )
                         # 存储非阻断warnings到build
-                        if warnings:
-                            self.repository.update_build(
-                                build_id,
-                                {"validation_warnings": warnings},
-                            )
+                        if docker_warnings:
+                            warnings.extend(docker_warnings)
                     except DockerServiceError as exc:
                         # DockerServiceError可能携带error_detail（如external stateful endpoint）
                         # 确保error_detail被保留并enriched
@@ -300,6 +299,14 @@ class WorkerRuntime:
                         raise
                     if any(len(f"{build.build_id}-{name}") > 128 for name in compose["services"]):
                         raise BuildInputError("Build-exclusive image tags must fit Docker's 128-character limit")
+                dockerfile_warnings = self._workspace_dockerfile_warnings(build, runtime_compose)
+                if dockerfile_warnings:
+                    warnings.extend(dockerfile_warnings)
+                if warnings:
+                    self.repository.update_build(
+                        build_id,
+                        {"validation_warnings": warnings},
+                    )
                 build_source = self.workspace.build_source(compose)
                 if build_source == "git" and not app.repository_url and any(service.get("build") is not None for service in compose["services"].values()):
                     raise BuildInputError("A repository_url is required for git builds; use x-orchestrator-build-source: workspace for uploaded sources")
@@ -741,11 +748,35 @@ class WorkerRuntime:
         return self._complete_deployment(build, build.jenkins_build_number)
 
     def _save_base_image_failure(self, source: str, exc: Exception, fallback: str, task_id: str | None) -> None:
+        safe_error = _safe_error(exc, fallback)
+        existing_getter = getattr(self.repository, "get_base_image", None)
+        existing = existing_getter(source) if callable(existing_getter) else None
+        if existing is not None and existing.status == "synced" and existing.harbor_reference:
+            outcome = existing.model_copy(
+                update={
+                    "error": None,
+                    "last_sync_error": safe_error,
+                    "updated_at": utc_now(),
+                }
+            )
+            self.repository.save_base_image(outcome)
+            self.builds.record_event(
+                _SYSTEM_APPID,
+                None,
+                "base_image.sync_degraded",
+                "Base image refresh failed; preserved existing Harbor mirror",
+                EventLevel.WARNING,
+                source_image=source,
+                harbor_reference=existing.harbor_reference,
+                task_id=task_id,
+            )
+            return
         outcome = BaseImage(
             source_image=source,
             harbor_reference="",
             status="failed",
-            error=_safe_error(exc, fallback),
+            error=safe_error,
+            last_sync_error=safe_error,
             synced_at=utc_now(),
         )
         self.repository.save_base_image(outcome)
@@ -1021,6 +1052,121 @@ class WorkerRuntime:
                     )
         return sensitive_values
 
+    def _harbor_registry_host(self) -> str | None:
+        raw = getattr(self.settings, "harbor_url", None)
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        value = raw.strip().rstrip("/")
+        parsed = urlsplit(value if "://" in value else f"//{value}")
+        return parsed.netloc.lower() or None
+
+    @staticmethod
+    def _extract_external_base_images(dockerfile_text: str, harbor_host: str) -> list[str]:
+        stages: set[str] = set()
+        args: dict[str, str] = {}
+        seen: set[str] = set()
+        external: list[str] = []
+        for raw_line in dockerfile_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            arg_match = re.match(r"^ARG\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", stripped, re.IGNORECASE)
+            if arg_match:
+                val = arg_match.group(2).strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+                    val = val[1:-1]
+                args[arg_match.group(1)] = val
+                continue
+            from_match = re.match(r"^FROM\s+(.+)$", stripped, re.IGNORECASE)
+            if not from_match:
+                continue
+            tokens = from_match.group(1).split()
+            idx = 0
+            while idx < len(tokens) and tokens[idx].startswith("--"):
+                idx += 1
+            if idx >= len(tokens):
+                continue
+            image_ref = tokens[idx].strip("'\"")
+            if idx + 2 < len(tokens) and tokens[idx + 1].upper() == "AS":
+                stages.add(tokens[idx + 2].lower())
+            image_ref = re.sub(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}",
+                lambda m: args.get(m.group(1), m.group(0)),
+                image_ref,
+            )
+            image_ref = re.sub(
+                r"\$([A-Za-z_][A-Za-z0-9_]*)",
+                lambda m: args.get(m.group(1), m.group(0)),
+                image_ref,
+            )
+            if "$" in image_ref:
+                continue
+            image_base = image_ref.split("@", 1)[0].lower()
+            if image_base == "scratch" or image_base in stages:
+                continue
+            if image_base.startswith(harbor_host + "/"):
+                continue
+            if image_ref not in seen:
+                seen.add(image_ref)
+                external.append(image_ref)
+        return external
+
+    def _workspace_dockerfile_warnings(self, build: BuildJob, compose: Mapping[str, Any]) -> list[dict[str, Any]]:
+        harbor_host = self._harbor_registry_host()
+        if not harbor_host or not build.workspace_snapshot or not build.workspace_file_count:
+            return []
+        snapshot_fn = getattr(self.workspace, "snapshot_path", None)
+        if not callable(snapshot_fn):
+            return []
+        snapshot_dir = snapshot_fn(build.appid, build.workspace_snapshot)
+        if not isinstance(snapshot_dir, Path):
+            return []
+        files_root = snapshot_dir / "files"
+        if not files_root.is_dir():
+            return []
+        services = compose.get("services") if isinstance(compose, Mapping) else None
+        if not isinstance(services, Mapping):
+            return []
+        resolved_root = files_root.resolve()
+        warnings: list[dict[str, Any]] = []
+        for service_name, service in services.items():
+            if not isinstance(service, Mapping):
+                continue
+            build_cfg = service.get("build")
+            if isinstance(build_cfg, str):
+                context_rel, dockerfile_rel = build_cfg, "Dockerfile"
+            elif isinstance(build_cfg, Mapping):
+                context_rel = build_cfg.get("context", ".")
+                dockerfile_rel = build_cfg.get("dockerfile", "Dockerfile")
+            else:
+                continue
+            try:
+                ctx_rel_path = WorkspaceStore.relative_path(str(context_rel), allow_root=True)
+                df_rel_path = WorkspaceStore.relative_path(str(dockerfile_rel))
+                df_path = files_root / ctx_rel_path / df_rel_path
+                resolved_df = df_path.resolve()
+            except (WorkspaceError, OSError, ValueError):
+                continue
+            if not resolved_df.is_relative_to(resolved_root) or df_path.is_symlink() or not df_path.is_file():
+                continue
+            try:
+                content = df_path.read_text(encoding="utf-8", errors="replace")[:262144]
+            except OSError:
+                continue
+            for base_image in self._extract_external_base_images(content, harbor_host):
+                warnings.append(
+                    {
+                        "code": "EXTERNAL_BASE_IMAGE_DETECTED",
+                        "severity": "warning",
+                        "blocking": False,
+                        "message": "检测到 Dockerfile 使用外部基础镜像，可能受外网或代理波动影响，建议改用平台 Harbor boot-images 基础镜像",
+                        "service": service_name,
+                        "base_image": base_image,
+                        "dockerfile": df_rel_path.as_posix(),
+                    }
+                )
+        return warnings
+
     def _jenkins_failure_diagnostic(self, build: BuildJob, number: int, result: str | None):
         """Return (message, error_detail, raw_log_excerpt, failure_logs) for a Jenkins failure."""
         message = f"Jenkins build finished with {result or 'unknown result'}；Jenkins #{number}"
@@ -1049,6 +1195,9 @@ class WorkerRuntime:
                 result=result,
             )
             detail["failure_site"] = FAILURE_SITE_JENKINS
+            harbor_host = self._harbor_registry_host()
+            if harbor_host:
+                detail["harbor_registry"] = harbor_host
             logs = failure_logs_payload(
                 source="jenkins_console",
                 raw_log_excerpt=diagnostic.raw_log_excerpt,
