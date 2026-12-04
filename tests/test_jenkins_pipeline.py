@@ -411,3 +411,92 @@ def test_pipeline_verification_rejects_changed_volume_contract(
 
     with pytest.raises(AssertionError):
         run_stage("Verify Artifact")
+
+
+def test_pipeline_injects_default_pip_index_url_into_temporary_dockerfile(
+    pipeline_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_dockerfile = (
+        "# syntax=docker/dockerfile:1\n"
+        "# escape=`\n"
+        "ARG PYTHON_TAG=3.13-slim\n"
+        "FROM `\n"
+        "  python:${PYTHON_TAG} AS builder\n"
+        "RUN pip install -r requirements.txt\n"
+        "RUN <<'PY'\n"
+        "sql = '''\n"
+        "SELECT *\n"
+        "FROM users\n"
+        "'''\n"
+        "PY\n"
+        "FROM python:3.13-slim\n"
+        "COPY --from=builder /app /app\n"
+    )
+    (pipeline_workspace / "Dockerfile").write_text(original_dockerfile, encoding="utf-8")
+    built_contents: list[tuple[list[str], str]] = []
+
+    def fake_run(command, **kwargs):
+        if command[:2] == ["docker", "build"]:
+            df_path = Path(command[command.index("-f") + 1])
+            built_contents.append((command, df_path.read_text(encoding="utf-8")))
+            assert df_path.parent != pipeline_workspace
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run_stage("Validate Compose")
+    run_stage("Build And Push")
+
+    assert len(built_contents) == 1
+    command, injected = built_contents[0]
+    temp_df = Path(command[command.index("-f") + 1])
+    assert not temp_df.exists()
+    assert (pipeline_workspace / "Dockerfile").read_text(encoding="utf-8") == original_dockerfile
+    expected = (
+        "# syntax=docker/dockerfile:1\n"
+        "# escape=`\n"
+        "ARG PYTHON_TAG=3.13-slim\n"
+        "FROM `\n"
+        "  python:${PYTHON_TAG} AS builder\n"
+        "ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/\n"
+        "RUN pip install -r requirements.txt\n"
+        "RUN <<'PY'\n"
+        "sql = '''\n"
+        "SELECT *\n"
+        "FROM users\n"
+        "'''\n"
+        "PY\n"
+        "FROM python:3.13-slim\n"
+        "ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/\n"
+        "COPY --from=builder /app /app\n"
+    )
+    assert injected == expected
+
+
+def test_pipeline_allows_disabling_or_overriding_pip_index_url(
+    pipeline_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_dockerfile = "FROM python:3.11-slim"
+    (pipeline_workspace / "Dockerfile").write_text(original_dockerfile, encoding="utf-8")
+    run_stage("Validate Compose")
+
+    built_files: list[tuple[str, str]] = []
+
+    def fake_run(command, **kwargs):
+        if command[:2] == ["docker", "build"]:
+            df_path = Path(command[command.index("-f") + 1])
+            built_files.append((str(df_path), df_path.read_text(encoding="utf-8")))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("ORCHESTRATOR_PIP_INDEX_URL", "")
+    run_stage("Build And Push")
+    assert built_files[-1] == ("Dockerfile", original_dockerfile)
+
+    monkeypatch.setenv("ORCHESTRATOR_PIP_INDEX_URL", "https://pypi.tuna.tsinghua.edu.cn/simple/")
+    run_stage("Build And Push")
+    assert built_files[-1][0] != "Dockerfile"
+    assert built_files[-1][1] == "FROM python:3.11-slim\nARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple/\n"
+
+    monkeypatch.setenv("ORCHESTRATOR_PIP_INDEX_URL", "https://bad url")
+    with pytest.raises(ValueError, match="ORCHESTRATOR_PIP_INDEX_URL"):
+        run_stage("Build And Push")
