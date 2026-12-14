@@ -28,6 +28,37 @@ class ResponsibleParty(str, Enum):
     UNKNOWN = "unknown"  # 未知（需排查）
 
 
+_SAFE_SERVICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_SAFE_CONFIG_PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9_.-]+)*")
+_SAFE_COMPOSE_FIELD_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_SAFE_ARG_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_SAFE_BOOT_IMAGE_RE = re.compile(r"[A-Za-z0-9._-]+(?::\d+)?/boot-images/[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+")
+
+_COMPOSE_INVALID_FIELD_LABELS = {
+    "ports": "端口（ports）",
+    "working_dir": "工作目录（working_dir）",
+    "environment": "环境变量（environment）",
+    "volumes": "卷挂载（volumes）",
+    "healthcheck": "健康检查（healthcheck）",
+    "deploy": "部署（deploy）",
+    "resources": "资源限制（resources）",
+    "depends_on": "服务依赖（depends_on）",
+    "command": "启动命令（command）",
+    "labels": "标签（labels）",
+    "shm_size": "共享内存（shm_size）",
+    "restart": "重启策略（restart）",
+    "image": "镜像（image）",
+    "build": "构建（build）",
+    "x-orchestrator-build-source": "构建来源（x-orchestrator-build-source）",
+}
+
+
+def _safe_identifier(value: Any, pattern: re.Pattern[str]) -> str:
+    if isinstance(value, str) and pattern.fullmatch(value):
+        return value
+    return ""
+
+
 def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """验证并清理metadata，保留完整结构但验证类型和格式，不能夹带secret"""
     if not isinstance(metadata, dict):
@@ -114,6 +145,15 @@ def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
             if isinstance(path, str) and 0 < len(path) < 200 and "://" not in path and "@" not in path:
                 safe[field] = path
 
+    if "compose_fields" in metadata and isinstance(metadata["compose_fields"], list):
+        safe_compose_fields = [
+            item
+            for item in metadata["compose_fields"][:10]
+            if isinstance(item, str) and _SAFE_COMPOSE_FIELD_RE.fullmatch(item)
+        ]
+        if safe_compose_fields:
+            safe["compose_fields"] = safe_compose_fields
+
     if "base_image" in metadata:
         base_image = metadata["base_image"]
         if (
@@ -126,6 +166,27 @@ def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
             and re.fullmatch(r"[A-Za-z0-9._:/-]+(?:@sha256:[a-fA-F0-9]{64})?", base_image)
         ):
             safe["base_image"] = base_image
+
+    if "base_image_arg" in metadata:
+        arg_name = metadata["base_image_arg"]
+        if isinstance(arg_name, str) and _SAFE_ARG_NAME_RE.fullmatch(arg_name):
+            safe["base_image_arg"] = arg_name
+
+    if "suggested_base_images" in metadata and isinstance(metadata["suggested_base_images"], list):
+        safe_suggestions = [
+            item
+            for item in metadata["suggested_base_images"][:5]
+            if isinstance(item, str)
+            and 0 < len(item) < 200
+            and "://" not in item
+            and "?" not in item
+            and "#" not in item
+            and "@" not in item
+            and not any(ch.isspace() for ch in item)
+            and _SAFE_BOOT_IMAGE_RE.fullmatch(item)
+        ]
+        if safe_suggestions:
+            safe["suggested_base_images"] = safe_suggestions
     
     # check_scope, failure_site, stage, source: 保留已有上下文字段
     for field in ("check_scope", "failure_site", "stage", "source", "service", "cause", "location"):
@@ -225,11 +286,46 @@ def get_safe_summary_from_template(code: str | None, subcode: str | None, metada
             if service:
                 return f"服务 {service} 的 Dockerfile 不存在"
             return "Compose 声明的 Dockerfile 在源码中不存在"
+        elif subcode == "EMPTY_BASE_IMAGE_ARG":
+            arg_name = metadata.get("base_image_arg", "")
+            if arg_name:
+                return f"Dockerfile 基础镜像参数 {arg_name} 为空"
+            return "Dockerfile 基础镜像构建参数为空"
         elif subcode == "BASE_IMAGE_PULL_FAILED":
             base_image = metadata.get("base_image", "")
             if base_image:
                 return f"基础镜像拉取失败：{base_image}"
             return "Dockerfile 声明的基础镜像拉取失败"
+        elif subcode == "UNSUPPORTED_PORT_BINDING":
+            service = _safe_identifier(metadata.get("service"), _SAFE_SERVICE_RE)
+            if service:
+                return f"服务 {service} 的端口绑定不受支持（Swarm 模式不支持宿主机 IP 绑定或端口范围）"
+            return "Compose 端口绑定不受支持（Swarm 模式不支持宿主机 IP 绑定或端口范围）"
+        elif subcode == "UNSUPPORTED_COMPOSE_FIELD":
+            service = _safe_identifier(metadata.get("service"), _SAFE_SERVICE_RE)
+            config_path = _safe_identifier(metadata.get("config_path"), _SAFE_CONFIG_PATH_RE)
+            compose_fields = metadata.get("compose_fields") or []
+            if service and compose_fields:
+                return f"服务 {service} 使用了不支持的 Compose 字段：{', '.join(compose_fields)}"
+            if compose_fields:
+                return f"Compose 使用了不支持的字段：{', '.join(compose_fields)}"
+            if service and config_path:
+                return f"服务 {service} 的配置 {config_path} 使用了不支持的 Compose 特性"
+            if service:
+                return f"服务 {service} 使用了不支持的 Compose 字段或特性"
+            return "Compose 使用了不支持的字段或构建隔离不允许的配置"
+        elif subcode == "INVALID_COMPOSE_CONFIG":
+            service = _safe_identifier(metadata.get("service"), _SAFE_SERVICE_RE)
+            config_path = _safe_identifier(metadata.get("config_path"), _SAFE_CONFIG_PATH_RE)
+            leaf = config_path.rsplit(".", 1)[-1] if config_path else ""
+            label = _COMPOSE_INVALID_FIELD_LABELS.get(leaf)
+            if service and label:
+                return f"服务 {service} 的 {label} 配置无效"
+            if service:
+                return f"服务 {service} 的 Compose 配置格式无效"
+            if label:
+                return f"Compose {label} 配置或构建输入无效"
+            return "Compose 配置格式或构建输入无效"
     elif code == "INFRASTRUCTURE_ERROR":
         if subcode == "BUILDER_PROXY_UNREACHABLE":
             return "构建机网络代理不可达，平台需排查构建环境"
@@ -295,12 +391,61 @@ def get_safe_remediation_from_template(code: str | None, subcode: str | None, me
             target = f"服务 {service} 的 build.dockerfile" if service else "build.dockerfile"
             hint = f"（当前为 {path}）" if path else ""
             return f"请确认 {target}{hint} 相对 build.context 真实存在，并注意文件名大小写。"
+        elif subcode == "EMPTY_BASE_IMAGE_ARG":
+            arg_name = metadata.get("base_image_arg", "")
+            suggestions = metadata.get("suggested_base_images") or []
+            arg_label = f"ARG {arg_name}" if arg_name else "FROM 引用的 ARG"
+            example_target = suggestions[0] if suggestions else "harbor.1oa.com.cn/boot-images/<语言镜像>:<已同步标签>"
+            example_line = f"ARG {arg_name}={example_target}" if arg_name else f"FROM {example_target}"
+            suggestion_hint = (
+                f"当前已同步参考镜像：{', '.join(suggestions)}。"
+                if suggestions
+                else "请通过 GET /api/v1/docker/base_image_list 查询已同步的 Harbor boot-images 镜像。"
+            )
+            return (
+                f"Dockerfile 中 {arg_label} 未设置默认值，导致 FROM 展开为空。"
+                "注意：当前 Jenkins 流水线不会将 docker-compose.yml 的 build.args 作为 --build-arg 透传给 docker build，"
+                "请勿只在 Compose 中填写 build.args。"
+                f"请直接在 Dockerfile 中设置默认值或写死镜像（例如：{example_line}），"
+                f"{suggestion_hint}修改提交后重新构建。"
+            )
         elif subcode == "BASE_IMAGE_PULL_FAILED":
             base_image = metadata.get("base_image", "")
             image_hint = f" {base_image}" if base_image else ""
+            suggestions = metadata.get("suggested_base_images") or []
+            replace_hint = (
+                f"请直接在 Dockerfile 中改用平台已同步的 Harbor boot-images 基础镜像（例如：{', '.join(suggestions)}）后重新构建；"
+                if suggestions
+                else "请直接在 Dockerfile 中改用平台 Harbor boot-images 基础镜像（可通过 GET /api/v1/docker/base_image_list 查询已同步标签）后重新构建；"
+            )
             return (
-                f"无法从外部仓库拉取基础镜像{image_hint}（可能因镜像标签不存在、需认证、或外网加速源不可用）。"
-                "请在 Dockerfile 中改用平台 Harbor boot-images 基础镜像（可通过 base_image_list 接口查询已同步标签）后重新构建。"
+                f"无法拉取基础镜像{image_hint}（外部镜像未在平台 boot-images 预置，或经 dockerhub-proxy 代理缓存未命中/首次解析失败返回 not found，不一定代表上游标签不存在）。"
+                f"{replace_hint}"
+                "注意：请直接修改 Dockerfile 的 FROM 行或 ARG 默认值，不要只在 docker-compose.yml 中配置 build.args（当前流水线不会透传 --build-arg）。"
+            )
+        elif subcode == "UNSUPPORTED_PORT_BINDING":
+            return (
+                "请检查 Compose 中所有服务的 ports 配置，移除宿主机 IP 前缀（如 127.0.0.1:）和端口范围语法，"
+                "改为仅声明容器端口（如 \"3306\"）或单端口映射（如 \"18080:8080\"）；"
+                "数据库等内部依赖服务建议仅使用服务名内网通信，不暴露宿主机端口。"
+            )
+        elif subcode == "UNSUPPORTED_COMPOSE_FIELD":
+            compose_fields = metadata.get("compose_fields") or []
+            if "env_file" in compose_fields:
+                return (
+                    "请移除 Compose 中的 env_file 配置，将变量显式声明在 services.<service>.environment 中"
+                    "（敏感值使用 ${VAR:?...} 占位符并通过应用配置注入）后重新构建。"
+                )
+            return (
+                "请移除或改写不受 Swarm / 构建隔离支持的 Compose 字段"
+                "（如 network_mode、container_name、init、privileged、外部 networks/secrets/configs、"
+                "非本地卷驱动或相对路径绑定卷等）后重新构建。"
+            )
+        elif subcode == "INVALID_COMPOSE_CONFIG":
+            return (
+                "请检查 Compose 配置格式与必填字段（如端口范围 1-65535、以 / 开头的 working_dir、"
+                "合法的 healthcheck/depends_on/volumes 定义或 git/workspace 构建源）后重新构建；"
+                "详细报错见 raw_log_excerpt。"
             )
     elif code == "INFRASTRUCTURE_ERROR":
         if subcode == "BUILDER_PROXY_UNREACHABLE":
@@ -360,6 +505,18 @@ _METADATA_IMAGE_RE = re.compile(
 )
 _REGISTRY_URL_HOST_RE = re.compile(
     r"\"https?://(?P<host>[A-Za-z0-9._-]+(?::\d+)?)/(?:v2|auth/token|service/token)",
+    re.IGNORECASE,
+)
+_HOST_IP_PORT_BINDING_RE = re.compile(
+    r"Compose host-IP(?: and port-range)? bindings are not supported for Swarm services",
+    re.IGNORECASE,
+)
+_SERVICE_PORT_CONTEXT_RE = re.compile(
+    r"\bservices\.(?P<service>[A-Za-z0-9][A-Za-z0-9_.-]{0,63})\.ports\b"
+)
+_EMPTY_BASE_IMAGE_ARG_RE = re.compile(
+    r"base\s+name\s+\(\s*(?:\$\{(?P<arg>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?P<arg_bare>[A-Za-z_][A-Za-z0-9_]*))?\s*\)\s+should\s+not\s+be\s+blank|"
+    r"InvalidDefaultArgInFrom:\s*Default\s+value\s+for\s+ARG\s+\$\{(?P<warn_arg>[A-Za-z_][A-Za-z0-9_]*)\}\s+results\s+in\s+empty",
     re.IGNORECASE,
 )
 
@@ -425,6 +582,27 @@ def infer_error_from_evidence(*texts: str | None, harbor_registry: str | None = 
             "config_path": f"services.{service}.build.dockerfile",
             "dockerfile_path": path,
         }
+    if _HOST_IP_PORT_BINDING_RE.search(blob):
+        inferred_port: dict[str, Any] = {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "UNSUPPORTED_PORT_BINDING",
+        }
+        svc_match = _SERVICE_PORT_CONTEXT_RE.search(blob)
+        if svc_match:
+            service = svc_match.group("service")
+            inferred_port["service"] = service
+            inferred_port["config_path"] = f"services.{service}.ports"
+        return inferred_port
+    match = _EMPTY_BASE_IMAGE_ARG_RE.search(blob)
+    if match:
+        inferred_arg: dict[str, Any] = {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "EMPTY_BASE_IMAGE_ARG",
+        }
+        arg_name = match.group("arg") or match.group("arg_bare") or match.group("warn_arg")
+        if arg_name:
+            inferred_arg["base_image_arg"] = arg_name
+        return inferred_arg
     base_image = _extract_failed_base_image(blob)
     if _PROXY_CONNECT_RE.search(blob):
         inferred: dict[str, Any] = {
@@ -528,13 +706,45 @@ def classify_error(
                 "user_action_required": True,
                 "action_guidance": "修正 Compose build.dockerfile 路径或补齐 Dockerfile 后重新构建",
             }
+        elif error_subcode == "EMPTY_BASE_IMAGE_ARG":
+            return {
+                "category": ErrorCategory.CONFIGURATION_ERROR,
+                "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
+                "retryable": False,
+                "user_action_required": True,
+                "action_guidance": "请在 Dockerfile 中直接为该 ARG 设置平台 Harbor boot-images 默认值（勿仅配置 build.args）后重新构建",
+            }
         elif error_subcode == "BASE_IMAGE_PULL_FAILED":
             return {
                 "category": ErrorCategory.CONFIGURATION_ERROR,
                 "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
                 "retryable": False,
                 "user_action_required": True,
-                "action_guidance": "请检查 Dockerfile 基础镜像标签，建议改用平台 Harbor boot-images 镜像后重新构建",
+                "action_guidance": "请直接在 Dockerfile 中改用平台 Harbor boot-images 已同步镜像（勿仅配置 build.args）后重新构建",
+            }
+        elif error_subcode == "UNSUPPORTED_PORT_BINDING":
+            return {
+                "category": ErrorCategory.CONFIGURATION_ERROR,
+                "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
+                "retryable": False,
+                "user_action_required": True,
+                "action_guidance": "修改 Compose ports 配置（移除宿主机 IP 绑定或端口范围）后重新创建构建",
+            }
+        elif error_subcode == "UNSUPPORTED_COMPOSE_FIELD":
+            return {
+                "category": ErrorCategory.CONFIGURATION_ERROR,
+                "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
+                "retryable": False,
+                "user_action_required": True,
+                "action_guidance": "移除或替换不受支持的 Compose 字段或特性后重新创建构建",
+            }
+        elif error_subcode == "INVALID_COMPOSE_CONFIG":
+            return {
+                "category": ErrorCategory.CONFIGURATION_ERROR,
+                "responsible_party": ResponsibleParty.APPLICATION_DEVELOPER,
+                "retryable": False,
+                "user_action_required": True,
+                "action_guidance": "修正 Compose 配置格式错误后重新创建构建",
             }
     elif error_code == "INFRASTRUCTURE_ERROR":
         if error_subcode == "BUILDER_PROXY_UNREACHABLE":
@@ -749,7 +959,11 @@ def enrich_error_detail(
         ("COMPOSE_CONFIG_ERROR", "UNSUPPORTED_GIT_BIND_MOUNT"),
         ("COMPOSE_CONFIG_ERROR", "MISSING_BUILD_CONTEXT"),
         ("COMPOSE_CONFIG_ERROR", "MISSING_DOCKERFILE"),
+        ("COMPOSE_CONFIG_ERROR", "EMPTY_BASE_IMAGE_ARG"),
         ("COMPOSE_CONFIG_ERROR", "BASE_IMAGE_PULL_FAILED"),
+        ("COMPOSE_CONFIG_ERROR", "UNSUPPORTED_PORT_BINDING"),
+        ("COMPOSE_CONFIG_ERROR", "UNSUPPORTED_COMPOSE_FIELD"),
+        ("COMPOSE_CONFIG_ERROR", "INVALID_COMPOSE_CONFIG"),
         ("INFRASTRUCTURE_ERROR", "BUILDER_PROXY_UNREACHABLE"),
         ("INFRASTRUCTURE_ERROR", "REGISTRY_UNREACHABLE"),
         ("DYNAMIC_ROUTE_ERROR", "ROUTE_ASSERTION_FAILED"),
@@ -777,7 +991,9 @@ def enrich_error_detail(
         "failure_site", "build_id", "stage", "source",
         # 白名单元数据（已通过_sanitize_metadata验证或为合法技术字段）
         "endpoint_variable", "missing_variables", "config_path", "check_scope", "service",
+        "compose_fields",
         "build_context_path", "dockerfile_path", "base_image",
+        "base_image_arg", "suggested_base_images",
         "route_path", "http_status", "probe_error_type",
         "cause", "location", "jenkins_build_number", "console_line",
         "exception_type",  # 保留但不信任
@@ -790,7 +1006,7 @@ def enrich_error_detail(
     if "missing_variables" in result:
         result = dict(result)  # 确保是可变dict
         result["missing_variables"] = _sanitize_metadata({"missing_variables": result["missing_variables"]}).get("missing_variables", [])
-    for field in ("base_image", "route_path", "http_status", "probe_error_type"):
+    for field in ("base_image", "base_image_arg", "suggested_base_images", "route_path", "http_status", "probe_error_type", "compose_fields"):
         if field in result:
             result = dict(result)
             sanitized_value = _sanitize_metadata({field: result[field]}).get(field)

@@ -88,6 +88,95 @@ _LOGICAL_LABEL = "io.docker-jenkins-orchestrator.logical-name"
 class DockerServiceError(AdapterError):
     """A Swarm operation failed without including sensitive service values."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_detail: dict[str, Any] | None = None,
+        raw_log_excerpt: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        if error_detail is not None:
+            self.error_detail = error_detail
+        if raw_log_excerpt is not None:
+            self.raw_log_excerpt = raw_log_excerpt
+
+
+_SAFE_PORT_EXCERPT_RE = re.compile(
+    r"^\s*(?:\d{1,3}(?:\.\d{1,3}){3}:)?\d+(?:-\d+)?(?::\d+(?:-\d+)?)?(?:/(?:tcp|udp|sctp))?\s*$",
+    re.IGNORECASE,
+)
+_SAFE_COMPOSE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _compose_validation_error(
+    message: str,
+    *,
+    subcode: str = "INVALID_COMPOSE_CONFIG",
+    service: str | None = None,
+    config_path: str | None = None,
+    compose_fields: list[str] | None = None,
+    endpoint_variable: str | None = None,
+    raw_detail: str | None = None,
+) -> DockerServiceError:
+    safe_service = service if isinstance(service, str) and _NAME_PATTERN.fullmatch(service) else None
+    detail: dict[str, Any] = {
+        "code": "COMPOSE_CONFIG_ERROR",
+        "subcode": subcode,
+        "recognized": True,
+    }
+    if safe_service:
+        detail["service"] = safe_service
+    if config_path:
+        detail["config_path"] = config_path
+    if compose_fields:
+        safe_fields = [item for item in compose_fields if isinstance(item, str) and _SAFE_COMPOSE_KEY_RE.fullmatch(item)]
+        if safe_fields:
+            detail["compose_fields"] = safe_fields
+    if endpoint_variable:
+        detail["endpoint_variable"] = endpoint_variable
+    location = config_path or (f"services.{safe_service}" if safe_service else "compose")
+    excerpt = f"[validating] {location}: {raw_detail or message}"
+    return DockerServiceError(message, error_detail=detail, raw_log_excerpt=excerpt)
+
+
+def _wrap_compose_error(
+    exc: DockerServiceError,
+    *,
+    service: str | None = None,
+    field: str | None = None,
+    default_subcode: str = "INVALID_COMPOSE_CONFIG",
+) -> DockerServiceError:
+    safe_service = service if isinstance(service, str) and _NAME_PATTERN.fullmatch(service) else None
+    existing_detail = getattr(exc, "error_detail", None)
+    detail = dict(existing_detail) if isinstance(existing_detail, dict) else {}
+    subcode = detail.get("subcode") or default_subcode
+    config_path = detail.get("config_path")
+    if safe_service:
+        detail["service"] = safe_service
+        if field:
+            config_path = f"services.{safe_service}.{field}"
+        elif not config_path:
+            config_path = f"services.{safe_service}"
+    elif field and not config_path:
+        config_path = field
+    if config_path:
+        detail["config_path"] = config_path
+    detail["code"] = detail.get("code") or "COMPOSE_CONFIG_ERROR"
+    detail["subcode"] = subcode
+    detail["recognized"] = True
+    location = config_path or (f"services.{safe_service}" if safe_service else "compose")
+    existing_excerpt = getattr(exc, "raw_log_excerpt", None)
+    if isinstance(existing_excerpt, str) and existing_excerpt.strip():
+        if config_path and config_path not in existing_excerpt:
+            suffix = existing_excerpt.split(": ", 1)[-1]
+            excerpt = f"[validating] {location}: {suffix}"
+        else:
+            excerpt = existing_excerpt
+    else:
+        excerpt = f"[validating] {location}: {exc}"
+    return DockerServiceError(str(exc), error_detail=detail, raw_log_excerpt=excerpt)
+
 
 @dataclass(frozen=True)
 class PublishedPort:
@@ -221,24 +310,53 @@ class DockerSwarmAdapter:
 
     def validate_build_compose(self, compose: Mapping[str, Any], *, environment: Mapping[str, str] | None = None) -> None:
         if compose.get("networks") or compose.get("secrets") or compose.get("configs"):
-            raise DockerServiceError("Build-isolated deployments cannot reference external networks, secrets or configs")
+            fields = [key for key in ("networks", "secrets", "configs") if compose.get(key)]
+            raise _compose_validation_error(
+                "Build-isolated deployments cannot reference external networks, secrets or configs",
+                subcode="UNSUPPORTED_COMPOSE_FIELD",
+                config_path="compose",
+                compose_fields=fields,
+            )
         volumes = compose.get("volumes", {})
         if not isinstance(volumes, Mapping):
-            raise DockerServiceError("Compose volumes must be a mapping")
-        for definition in volumes.values():
+            raise _compose_validation_error(
+                "Compose volumes must be a mapping",
+                subcode="INVALID_COMPOSE_CONFIG",
+                config_path="volumes",
+            )
+        for vol_name, definition in volumes.items():
+            vol_path = f"volumes.{vol_name}" if isinstance(vol_name, str) and _NAME_PATTERN.fullmatch(vol_name) else "volumes"
             if definition is not None and not isinstance(definition, Mapping):
-                raise DockerServiceError("Compose volume definition is invalid")
+                raise _compose_validation_error(
+                    "Compose volume definition is invalid",
+                    subcode="INVALID_COMPOSE_CONFIG",
+                    config_path=vol_path,
+                )
             if isinstance(definition, Mapping) and (definition.get("external") or definition.get("driver_opts") or definition.get("driver") not in (None, "local")):
-                raise DockerServiceError("Shared/external volume backends cannot be isolated by build")
-        for definition in self._compose_services(compose).values():
+                raise _compose_validation_error(
+                    "Shared/external volume backends cannot be isolated by build",
+                    subcode="UNSUPPORTED_COMPOSE_FIELD",
+                    config_path=vol_path,
+                )
+        for svc_name, definition in self._compose_services(compose).items():
             for mount in definition.get("volumes", []):
                 source = mount.split(":")[0] if isinstance(mount, str) else mount.get("source", "") if isinstance(mount, Mapping) else ""
                 if not isinstance(source, str) or not source:
-                    raise DockerServiceError("Anonymous mounts are not supported in build-isolated deployments")
+                    raise _compose_validation_error(
+                        "Anonymous mounts are not supported in build-isolated deployments",
+                        subcode="UNSUPPORTED_COMPOSE_FIELD",
+                        service=svc_name,
+                        config_path=f"services.{svc_name}.volumes" if _NAME_PATTERN.fullmatch(svc_name) else "volumes",
+                    )
                 if source.startswith("/"):
                     allowed = getattr(self, "_allowed_bind_root", self.workspace_host_root)
                     if allowed is None or not Path(source).is_relative_to(allowed) or ".." in Path(source).parts:
-                        raise DockerServiceError("Absolute bind mounts must belong to the build workspace")
+                        raise _compose_validation_error(
+                            "Absolute bind mounts must belong to the build workspace",
+                            subcode="UNSUPPORTED_COMPOSE_FIELD",
+                            service=svc_name,
+                            config_path=f"services.{svc_name}.volumes" if _NAME_PATTERN.fullmatch(svc_name) else "volumes",
+                        )
         warnings = self._validate_private_backends(compose, environment or {})
         return warnings
 
@@ -323,7 +441,13 @@ class DockerSwarmAdapter:
                 
                 # Unresolved variables are errors
                 if "${" in value:
-                    raise DockerServiceError(f"Stateful endpoint configuration {key} is unresolved")
+                    raise _compose_validation_error(
+                        f"Stateful endpoint configuration {key} is unresolved",
+                        subcode="INVALID_COMPOSE_CONFIG",
+                        service=service_name,
+                        config_path=f"services.{service_name}.environment.{key}" if _NAME_PATTERN.fullmatch(service_name) else f"environment.{key}",
+                        endpoint_variable=key,
+                    )
                 
                 # Try to parse as URI
                 try:
@@ -357,8 +481,11 @@ class DockerSwarmAdapter:
                         "action_guidance": "检查端点配置格式是否正确",
                         "recognized": True,
                     }
-                    exc = DockerServiceError(f"Invalid stateful endpoint format in {key}")
-                    exc.error_detail = error_detail
+                    exc = DockerServiceError(
+                        f"Invalid stateful endpoint format in {key}",
+                        error_detail=error_detail,
+                        raw_log_excerpt=f"[validating] services.{service_name}.environment.{key}: Invalid stateful endpoint format in {key}",
+                    )
                     raise exc
                 
                 # Valid format - check if external
@@ -672,13 +799,22 @@ class DockerSwarmAdapter:
     @staticmethod
     def _validate_service_name(name: Any) -> None:
         if not isinstance(name, str) or not _NAME_PATTERN.fullmatch(name):
-            raise DockerServiceError("Compose service name is invalid")
+            raise _compose_validation_error(
+                "Compose service name is invalid",
+                subcode="INVALID_COMPOSE_CONFIG",
+                config_path="services",
+            )
 
     @staticmethod
     def _validate_service_image(name: str, definition: Mapping[str, Any]) -> None:
         image = definition.get("image")
         if not isinstance(image, str) or not image.strip():
-            raise DockerServiceError(f"Compose service {name} must define an image")
+            raise _compose_validation_error(
+                f"Compose service {name} must define an image",
+                subcode="INVALID_COMPOSE_CONFIG",
+                service=name,
+                config_path=f"services.{name}.image" if _NAME_PATTERN.fullmatch(name) else "services",
+            )
 
     def _client(self) -> Any:
         if self._docker_client is None:
@@ -1032,25 +1168,38 @@ class DockerSwarmAdapter:
         dependencies: dict[str, set[str]] = {}
         for name, definition in services.items():
             raw = definition.get("depends_on")
+            svc_path = f"services.{name}.depends_on" if isinstance(name, str) and _NAME_PATTERN.fullmatch(name) else "services"
             if raw is None:
                 dependencies[name] = set()
             elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
                 if not all(isinstance(item, str) and item for item in raw):
-                    raise DockerServiceError(f"Compose service {name} has an invalid dependency name")
+                    raise _compose_validation_error(
+                        f"Compose service {name} has an invalid dependency name",
+                        service=name,
+                        config_path=svc_path,
+                    )
                 dependencies[name] = set(raw)
             elif isinstance(raw, Mapping):
                 if not all(isinstance(item, str) and item for item in raw):
-                    raise DockerServiceError(f"Compose service {name} has an invalid dependency name")
+                    raise _compose_validation_error(
+                        f"Compose service {name} has an invalid dependency name",
+                        service=name,
+                        config_path=svc_path,
+                    )
                 dependencies[name] = set(raw)
             else:
-                raise DockerServiceError(f"Compose depends_on for {name} is invalid")
+                raise _compose_validation_error(
+                    f"Compose depends_on for {name} is invalid",
+                    service=name,
+                    config_path=svc_path,
+                )
 
         ordered: list[str] = []
         remaining = {name: set(items) for name, items in dependencies.items()}
         while remaining:
             ready = sorted(name for name, items in remaining.items() if not items)
             if not ready:
-                raise DockerServiceError("Compose depends_on contains a cycle")
+                raise _compose_validation_error("Compose depends_on contains a cycle", config_path="services")
             ordered.extend(ready)
             for name in ready:
                 remaining.pop(name)
@@ -1350,25 +1499,77 @@ class DockerSwarmAdapter:
             # Run all pure input conversions before deploy() creates the
             # application network. This keeps malformed artifacts atomic:
             # validation errors must not leave infrastructure behind.
-            cls._environment(definition.get("environment"))
-            cls._labels("validation", name, definition.get("labels"))
-            cls._ports(definition.get("ports"))
+            try:
+                cls._environment(definition.get("environment"))
+            except DockerServiceError as exc:
+                raise _wrap_compose_error(exc, service=name, field="environment") from exc
+            try:
+                cls._labels("validation", name, definition.get("labels"))
+            except DockerServiceError as exc:
+                raise _wrap_compose_error(exc, service=name, field="labels") from exc
+            try:
+                cls._ports(definition.get("ports"))
+            except DockerServiceError as exc:
+                raise _wrap_compose_error(exc, service=name, field="ports") from exc
             command = definition.get("command")
             if command is not None:
-                cls._command(command)
+                try:
+                    cls._command(command)
+                except DockerServiceError as exc:
+                    raise _wrap_compose_error(exc, service=name, field="command") from exc
             working_dir = definition.get("working_dir")
             if working_dir is not None and (not isinstance(working_dir, str) or not working_dir.startswith("/")):
-                raise DockerServiceError("Compose working directory is invalid")
-            cls._mounts(definition.get("volumes"))
+                raise _compose_validation_error(
+                    "Compose working directory is invalid",
+                    service=name,
+                    config_path=f"services.{name}.working_dir" if _NAME_PATTERN.fullmatch(name) else "working_dir",
+                )
+            try:
+                cls._mounts(definition.get("volumes"))
+            except DockerServiceError as exc:
+                default_subcode = (
+                    "UNSUPPORTED_COMPOSE_FIELD"
+                    if "relative bind volume paths are not supported" in str(exc)
+                    else "INVALID_COMPOSE_CONFIG"
+                )
+                raise _wrap_compose_error(exc, service=name, field="volumes", default_subcode=default_subcode) from exc
             if definition.get("shm_size") is not None:
-                cls._shm_mount(definition["shm_size"])
-            cls._healthcheck(definition.get("healthcheck"))
-            cls._mode(definition.get("deploy"))
-            cls._restart_policy(definition.get("restart"), definition.get("deploy"))
-            cls._resources(definition.get("deploy"))
+                try:
+                    cls._shm_mount(definition["shm_size"])
+                except DockerServiceError as exc:
+                    raise _wrap_compose_error(exc, service=name, field="shm_size") from exc
+            try:
+                cls._healthcheck(definition.get("healthcheck"))
+            except DockerServiceError as exc:
+                default_subcode = (
+                    "UNSUPPORTED_COMPOSE_FIELD" if "unsupported fields" in str(exc) else "INVALID_COMPOSE_CONFIG"
+                )
+                raise _wrap_compose_error(exc, service=name, field="healthcheck", default_subcode=default_subcode) from exc
+            try:
+                cls._mode(definition.get("deploy"))
+            except DockerServiceError as exc:
+                raise _wrap_compose_error(exc, service=name, field="deploy") from exc
+            try:
+                cls._restart_policy(definition.get("restart"), definition.get("deploy"))
+            except DockerServiceError as exc:
+                field_name = "restart" if definition.get("restart") is not None and not (
+                    isinstance(definition.get("deploy"), Mapping) and definition["deploy"].get("restart_policy") is not None
+                ) else "deploy"
+                raise _wrap_compose_error(exc, service=name, field=field_name) from exc
+            try:
+                cls._resources(definition.get("deploy"))
+            except DockerServiceError as exc:
+                default_subcode = (
+                    "UNSUPPORTED_COMPOSE_FIELD" if "unsupported fields" in str(exc) else "INVALID_COMPOSE_CONFIG"
+                )
+                raise _wrap_compose_error(exc, service=name, field="deploy", default_subcode=default_subcode) from exc
             if "env_file" in definition:
-                raise DockerServiceError(
-                    f"Compose service {name} uses env_file; resolve it into environment before deployment"
+                raise _compose_validation_error(
+                    f"Compose service {name} uses env_file; resolve it into environment before deployment",
+                    subcode="UNSUPPORTED_COMPOSE_FIELD",
+                    service=name,
+                    config_path=f"services.{name}.env_file" if _NAME_PATTERN.fullmatch(name) else "env_file",
+                    compose_fields=["env_file"],
                 )
             rejected = sorted(
                 key
@@ -1376,61 +1577,113 @@ class DockerSwarmAdapter:
                 if key in cls._rejected_service_fields() or (key not in _SUPPORTED_SERVICE_FIELDS and not key.startswith("x-"))
             )
             if rejected:
-                raise DockerServiceError(
-                    f"Compose service {name} uses unsupported fields: {', '.join(rejected)}"
+                raise _compose_validation_error(
+                    f"Compose service {name} uses unsupported fields: {', '.join(rejected)}",
+                    subcode="UNSUPPORTED_COMPOSE_FIELD",
+                    service=name,
+                    config_path=f"services.{name}" if _NAME_PATTERN.fullmatch(name) else "services",
+                    compose_fields=rejected,
                 )
             deploy = definition.get("deploy")
             if deploy is not None:
                 if not isinstance(deploy, Mapping):
-                    raise DockerServiceError(f"Compose deploy settings for {name} are invalid")
+                    raise _compose_validation_error(
+                        f"Compose deploy settings for {name} are invalid",
+                        service=name,
+                        config_path=f"services.{name}.deploy" if _NAME_PATTERN.fullmatch(name) else "deploy",
+                    )
                 unsupported_deploy = sorted(set(deploy) - (_SUPPORTED_DEPLOY_FIELDS | {"resources"}))
                 if unsupported_deploy:
-                    raise DockerServiceError(
-                        f"Compose deploy settings for {name} use unsupported fields: {', '.join(unsupported_deploy)}"
+                    raise _compose_validation_error(
+                        f"Compose deploy settings for {name} use unsupported fields: {', '.join(unsupported_deploy)}",
+                        subcode="UNSUPPORTED_COMPOSE_FIELD",
+                        service=name,
+                        config_path=f"services.{name}.deploy" if _NAME_PATTERN.fullmatch(name) else "deploy",
+                        compose_fields=unsupported_deploy,
                     )
                 restart_policy = deploy.get("restart_policy")
                 if isinstance(restart_policy, Mapping):
                     unsupported_policy = sorted(set(restart_policy) - {"condition"})
                     if unsupported_policy:
-                        raise DockerServiceError(
-                            f"Compose restart policy for {name} uses unsupported fields: {', '.join(unsupported_policy)}"
+                        raise _compose_validation_error(
+                            f"Compose restart policy for {name} uses unsupported fields: {', '.join(unsupported_policy)}",
+                            subcode="UNSUPPORTED_COMPOSE_FIELD",
+                            service=name,
+                            config_path=f"services.{name}.deploy" if _NAME_PATTERN.fullmatch(name) else "deploy",
+                            compose_fields=unsupported_policy,
                         )
                 resources = deploy.get("resources")
                 if resources is not None:
-                    cls._validate_resources(name, resources)
+                    try:
+                        cls._validate_resources(name, resources)
+                    except DockerServiceError as exc:
+                        default_subcode = (
+                            "UNSUPPORTED_COMPOSE_FIELD" if "unsupported fields" in str(exc) else "INVALID_COMPOSE_CONFIG"
+                        )
+                        raise _wrap_compose_error(exc, service=name, field="deploy", default_subcode=default_subcode) from exc
 
             depends_on = definition.get("depends_on")
             if depends_on is not None:
+                dep_path = f"services.{name}.depends_on" if _NAME_PATTERN.fullmatch(name) else "depends_on"
                 if isinstance(depends_on, Sequence) and not isinstance(depends_on, (str, bytes)):
                     if not all(isinstance(item, str) and item for item in depends_on):
-                        raise DockerServiceError(f"Compose service {name} has an invalid dependency name")
+                        raise _compose_validation_error(
+                            f"Compose service {name} has an invalid dependency name",
+                            service=name,
+                            config_path=dep_path,
+                        )
                     dependencies = {item: {} for item in depends_on}
                 elif isinstance(depends_on, Mapping):
                     dependencies = depends_on
                 else:
-                    raise DockerServiceError(f"Compose depends_on for {name} is invalid")
+                    raise _compose_validation_error(
+                        f"Compose depends_on for {name} is invalid",
+                        service=name,
+                        config_path=dep_path,
+                    )
                 for dependency, config in dependencies.items():
                     if not isinstance(dependency, str) or not dependency:
-                        raise DockerServiceError(f"Compose service {name} has an invalid dependency name")
+                        raise _compose_validation_error(
+                            f"Compose service {name} has an invalid dependency name",
+                            service=name,
+                            config_path=dep_path,
+                        )
                     if dependency not in services:
-                        raise DockerServiceError(f"Compose service {name} depends on unknown service {dependency}")
+                        raise _compose_validation_error(
+                            f"Compose service {name} depends on unknown service {dependency}",
+                            service=name,
+                            config_path=dep_path,
+                        )
                     if config in (None, {}):
                         continue
                     if not isinstance(config, Mapping):
-                        raise DockerServiceError(f"Compose dependency {name}->{dependency} is invalid")
+                        raise _compose_validation_error(
+                            f"Compose dependency {name}->{dependency} is invalid",
+                            service=name,
+                            config_path=dep_path,
+                        )
                     unsupported_config = sorted(set(config) - {"condition"})
                     if unsupported_config:
-                        raise DockerServiceError(
-                            f"Compose dependency {name}->{dependency} uses unsupported fields: {', '.join(unsupported_config)}"
+                        raise _compose_validation_error(
+                            f"Compose dependency {name}->{dependency} uses unsupported fields: {', '.join(unsupported_config)}",
+                            subcode="UNSUPPORTED_COMPOSE_FIELD",
+                            service=name,
+                            config_path=dep_path,
+                            compose_fields=unsupported_config,
                         )
                     condition = config.get("condition", "service_started")
                     if condition not in _DEPENDENCY_CONDITIONS:
-                        raise DockerServiceError(
-                            f"Compose dependency {name}->{dependency} uses unsupported condition {condition}"
+                        raise _compose_validation_error(
+                            f"Compose dependency {name}->{dependency} uses unsupported condition {condition}",
+                            subcode="UNSUPPORTED_COMPOSE_FIELD",
+                            service=name,
+                            config_path=dep_path,
                         )
                     if condition == "service_healthy" and not services[dependency].get("healthcheck"):
-                        raise DockerServiceError(
-                            f"Compose dependency {name}->{dependency} requires service_healthy but has no healthcheck"
+                        raise _compose_validation_error(
+                            f"Compose dependency {name}->{dependency} requires service_healthy but has no healthcheck",
+                            service=name,
+                            config_path=dep_path,
                         )
 
     @staticmethod
@@ -1515,46 +1768,53 @@ class DockerSwarmAdapter:
     @staticmethod
     def _compose_services(compose: Mapping[str, Any]) -> Mapping[str, Mapping[str, Any]]:
         if not isinstance(compose, Mapping):
-            raise DockerServiceError("Compose document must be a mapping")
+            raise _compose_validation_error("Compose document must be a mapping", config_path="compose")
         services = compose.get("services")
         if not isinstance(services, Mapping) or not services:
-            raise DockerServiceError("Compose document must contain services")
+            raise _compose_validation_error("Compose document must contain services", config_path="services")
         if not all(isinstance(name, str) and isinstance(value, Mapping) for name, value in services.items()):
-            raise DockerServiceError("Compose services must be named mappings")
+            raise _compose_validation_error("Compose services must be named mappings", config_path="services")
         return services
 
     @staticmethod
     def _validate_top_level(compose: Any) -> None:
         if not isinstance(compose, Mapping):
-            raise DockerServiceError("Compose document must be a mapping")
+            raise _compose_validation_error("Compose document must be a mapping", config_path="compose")
         unsupported = sorted(
             key for key in compose if key not in _SUPPORTED_TOP_LEVEL_FIELDS and not str(key).startswith("x-")
         )
         if unsupported:
-            raise DockerServiceError(
-                f"Compose document uses unsupported top-level fields: {', '.join(map(str, unsupported))}"
+            raise _compose_validation_error(
+                f"Compose document uses unsupported top-level fields: {', '.join(map(str, unsupported))}",
+                subcode="UNSUPPORTED_COMPOSE_FIELD",
+                config_path="compose",
+                compose_fields=[str(item) for item in unsupported],
             )
         volumes = compose.get("volumes")
         if volumes is None:
             return
         if not isinstance(volumes, Mapping):
-            raise DockerServiceError("Compose top-level volumes must be a mapping")
+            raise _compose_validation_error("Compose top-level volumes must be a mapping", config_path="volumes")
         for name, definition in volumes.items():
             if not isinstance(name, str) or not name:
-                raise DockerServiceError("Compose volume name is invalid")
+                raise _compose_validation_error("Compose volume name is invalid", config_path="volumes")
+            vol_path = f"volumes.{name}" if _NAME_PATTERN.fullmatch(name) else "volumes"
             if definition in (None, {}):
                 continue
             if not isinstance(definition, Mapping):
-                raise DockerServiceError(f"Compose volume {name} is invalid")
+                raise _compose_validation_error(f"Compose volume {name} is invalid", config_path=vol_path)
             unsupported_volume = sorted(set(definition) - {"name", "external"})
             if unsupported_volume:
-                raise DockerServiceError(
-                    f"Compose volume {name} uses unsupported fields: {', '.join(unsupported_volume)}"
+                raise _compose_validation_error(
+                    f"Compose volume {name} uses unsupported fields: {', '.join(unsupported_volume)}",
+                    subcode="UNSUPPORTED_COMPOSE_FIELD",
+                    config_path=vol_path,
+                    compose_fields=unsupported_volume,
                 )
             if "name" in definition and (not isinstance(definition["name"], str) or not definition["name"].strip()):
-                raise DockerServiceError(f"Compose volume {name} has an invalid name")
+                raise _compose_validation_error(f"Compose volume {name} has an invalid name", config_path=vol_path)
             if "external" in definition and not isinstance(definition["external"], bool):
-                raise DockerServiceError(f"Compose volume {name} has an invalid external flag")
+                raise _compose_validation_error(f"Compose volume {name} has an invalid external flag", config_path=vol_path)
 
     @staticmethod
     def _namespace(appid: str) -> str:
@@ -1812,14 +2072,21 @@ class DockerSwarmAdapter:
         if protocol not in _PORT_PROTOCOLS:
             raise DockerServiceError("Compose service port protocol is invalid")
         parts = value.split(":")
+        # Swarm endpoint specifications do not support per-service host
+        # IP bindings, and port ranges require one service per binding.
+        if len(parts) not in {1, 2} or any(re.fullmatch(r"\d+-\d+", part) for part in parts):
+            message = "Compose host-IP and port-range bindings are not supported for Swarm services"
+            raw_detail = f"{message} ({value})" if _SAFE_PORT_EXCERPT_RE.fullmatch(value) else message
+            raise _compose_validation_error(
+                message,
+                subcode="UNSUPPORTED_PORT_BINDING",
+                config_path="ports",
+                raw_detail=raw_detail,
+            )
         if len(parts) == 1:
             target, published = cls._port_number(parts[0]), None
-        elif len(parts) == 2:
-            published, target = cls._port_number(parts[0]), cls._port_number(parts[1])
         else:
-            # Swarm endpoint specifications do not support per-service host
-            # IP bindings, and port ranges require one service per binding.
-            raise DockerServiceError("Compose host-IP and port-range bindings are not supported for Swarm services")
+            published, target = cls._port_number(parts[0]), cls._port_number(parts[1])
         return PublishedPort(target_port=target, published_port=published, protocol=protocol)
 
     @classmethod
@@ -1835,7 +2102,11 @@ class DockerSwarmAdapter:
         }:
             raise DockerServiceError("Compose service port is invalid")
         if raw.get("host_ip") not in (None, ""):
-            raise DockerServiceError("Compose host-IP bindings are not supported for Swarm services")
+            raise _compose_validation_error(
+                "Compose host-IP bindings are not supported for Swarm services",
+                subcode="UNSUPPORTED_PORT_BINDING",
+                config_path="ports",
+            )
         return PublishedPort(target_port=target, published_port=published, protocol=protocol, mode=mode)
 
     @staticmethod

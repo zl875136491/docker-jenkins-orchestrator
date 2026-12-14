@@ -486,17 +486,15 @@ def test_source_relative_bind_fails_before_gitlab_or_jenkins_without_changing_sa
     assert stored is not None
     assert stored.status is BuildStatus.FAILED
     assert stored.error is not None
-    assert (
-        "不支持将Git仓库目录绑定到容器" in stored.error
-        or "Workspace mount source is empty" in stored.error
-        or "not supported for Git-based builds" in stored.error
-        or "relative bind volume paths are not supported" in stored.error
-        or "构建失败，请联系平台排查" in stored.error
-    )
     detail = stored.error_detail or {}
-    if detail.get("subcode") == "UNSUPPORTED_GIT_BIND_MOUNT":
-        assert detail.get("code") == "COMPOSE_CONFIG_ERROR"
-        assert detail.get("recognized") is True
+    assert detail.get("code") == "COMPOSE_CONFIG_ERROR"
+    assert detail.get("recognized") is True
+    if source_mount == "~/app:/workspace":
+        assert detail.get("subcode") == "UNSUPPORTED_COMPOSE_FIELD"
+        assert "relative bind volume paths are not supported" in (stored.raw_log_excerpt or "")
+    else:
+        assert detail.get("subcode") == "UNSUPPORTED_GIT_BIND_MOUNT"
+        assert "不支持将Git仓库目录绑定到容器" in stored.error
     assert stored.git_commit_sha == "a" * 40
     assert stored.jenkins_queue_url is None
     assert stored.jenkins_build_number is None
@@ -516,15 +514,19 @@ def test_source_relative_bind_fails_before_gitlab_or_jenkins_without_changing_sa
 
 
 @pytest.mark.parametrize(
-    ("runtime_fields", "error_fragment"),
+    ("runtime_fields", "error_fragment", "expected_subcode"),
     [
-        ({"ports": ["invalid"]}, "Compose service port is invalid"),
-        ({"working_dir": "workspace"}, "Compose working directory is invalid"),
-        ({"network_mode": "host"}, "uses unsupported fields: network_mode"),
-        ({"env_file": [".env"]}, "uses env_file"),
+        ({"ports": ["invalid"]}, "Compose service port is invalid", "INVALID_COMPOSE_CONFIG"),
+        ({"ports": ["127.0.0.1:3306:3306"]}, "host-IP and port-range bindings", "UNSUPPORTED_PORT_BINDING"),
+        ({"ports": ["8000-8005:8000-8005"]}, "host-IP and port-range bindings", "UNSUPPORTED_PORT_BINDING"),
+        ({"working_dir": "workspace"}, "Compose working directory is invalid", "INVALID_COMPOSE_CONFIG"),
+        ({"network_mode": "host"}, "uses unsupported fields: network_mode", "UNSUPPORTED_COMPOSE_FIELD"),
+        ({"env_file": [".env"]}, "uses env_file", "UNSUPPORTED_COMPOSE_FIELD"),
     ],
 )
-def test_source_runtime_fields_are_validated_before_external_builds(runtime_fields: dict, error_fragment: str) -> None:
+def test_source_runtime_fields_are_validated_before_external_builds(
+    runtime_fields: dict, error_fragment: str, expected_subcode: str
+) -> None:
     source = deepcopy(APP_COMPOSE)
     source["services"]["api"].update(runtime_fields)
     jenkins = FakeJenkins([])
@@ -535,7 +537,19 @@ def test_source_runtime_fields_are_validated_before_external_builds(runtime_fiel
     result = harness.runtime.start_build(build.build_id, task_id="start-task")
 
     assert result == {"build_id": build.build_id, "status": "failed"}
-    assert error_fragment in harness.container.repository.get_build(build.build_id).error
+    stored = harness.container.repository.get_build(build.build_id)
+    assert stored is not None
+    assert stored.failure_site == "validating"
+    assert stored.error is not None and "请联系平台排查" not in stored.error
+    assert stored.raw_log_excerpt is not None and error_fragment in stored.raw_log_excerpt
+    assert stored.failure_logs and error_fragment in (stored.failure_logs.get("raw_log_excerpt") or "")
+    detail = stored.error_detail or {}
+    assert detail.get("code") == "COMPOSE_CONFIG_ERROR"
+    assert detail.get("subcode") == expected_subcode
+    assert detail.get("recognized") is True
+    assert detail.get("service") == "api"
+    assert detail.get("responsible_party") == "application_developer"
+    assert detail.get("user_action_required") is True
     assert gitlab.calls == []
     assert jenkins.requests == []
     assert harness.scheduled_polls == []
@@ -748,7 +762,11 @@ def test_source_preflight_does_not_replace_strict_deployment_artifact_validation
 
     assert started == {"build_id": build.build_id, "status": "building"}
     assert completed == {"build_id": build.build_id, "status": "failed"}
-    assert error_fragment in harness.container.repository.get_build(build.build_id).error
+    stored = harness.container.repository.get_build(build.build_id)
+    assert stored is not None and stored.error is not None
+    assert stored.raw_log_excerpt is not None and error_fragment in stored.raw_log_excerpt
+    assert stored.error_detail is not None
+    assert stored.error_detail.get("responsible_party") == "unknown"
     assert docker_services.calls == []
     assert harness.container.repository.list_user_images("demo") == []
     assert harness.container.repository.list_services("demo") == []
@@ -778,7 +796,7 @@ def test_artifact_cannot_drop_source_published_ports() -> None:
     assert result == {"build_id": build.build_id, "status": "failed"}
     assert stored is not None
     assert stored.error is not None
-    assert "changed ports" in stored.error
+    assert stored.raw_log_excerpt is not None and "changed ports" in stored.raw_log_excerpt
     assert docker_services.calls == []
     assert harness.container.repository.list_services("demo") == []
 
@@ -1437,3 +1455,55 @@ def test_worker_poll_enriches_proxy_and_pull_jenkins_failures(
     assert failed.error_detail["recognized"] is True
     assert failed.error_detail["user_action_required"] is expected_user_action
     assert "harbor_registry" not in failed.error_detail
+
+
+def test_worker_poll_suggests_matching_synced_boot_images_for_empty_arg_and_pull_failure() -> None:
+    for console_log, expected_subcode, expected_top_image, expected_substring in (
+        (
+            "[Pipeline] { (Build And Push)\n"
+            "#1 WARN: InvalidDefaultArgInFrom: Default value for ARG ${NODE_BASE_IMAGE} results in empty or invalid base image name (line 3)\n"
+            "ERROR: failed to build: failed to solve: base name (${NODE_BASE_IMAGE}) should not be blank\n",
+            "EMPTY_BASE_IMAGE_ARG",
+            "harbor.example/boot-images/node:20.18.1-alpine3.20",
+            "build.args",
+        ),
+        (
+            "[Pipeline] { (Build And Push)\n"
+            "#2 [auth] dockerhub-proxy/library/python:pull library/python:pull token for harbor.example\n"
+            "#3 [internal] load metadata for docker.io/library/python:3.12-slim-bookworm\n"
+            "#3 ERROR: docker.io/library/python:3.12-slim-bookworm: not found\n"
+            "ERROR: failed to build: failed to solve: python:3.12-slim-bookworm: failed to resolve source metadata for docker.io/library/python:3.12-slim-bookworm: not found\n",
+            "BASE_IMAGE_PULL_FAILED",
+            "harbor.example/boot-images/python:3.12.8-slim-bookworm",
+            "dockerhub-proxy",
+        ),
+    ):
+        jenkins = FakeJenkins(
+            [JenkinsQueueItem("https://jenkins.example/queue/item/61/", 61, build_number=61)],
+            build=JenkinsBuild(61, False, "FAILURE"),
+            console_log=console_log,
+        )
+        harness = make_harness(jenkins=jenkins)
+        for src, ref in (
+            ("node:20.18.1-alpine3.20", "harbor.example/boot-images/node:20.18.1-alpine3.20"),
+            ("python:3.11.11-slim-bookworm", "harbor.example/boot-images/python:3.11.11-slim-bookworm"),
+            ("python:3.12.8-slim-bookworm", "harbor.example/boot-images/python:3.12.8-slim-bookworm"),
+            ("python:3.13.1-slim-bookworm", "harbor.example/boot-images/python:3.13.1-slim-bookworm"),
+        ):
+            harness.container.repository.save_base_image(
+                BaseImage(source_image=src, harbor_reference=ref, status="synced", synced_at=utc_now())
+            )
+        build = queue_build(harness)
+        assert harness.runtime.start_build(build.build_id, "start")["status"] == "building"
+        assert harness.runtime.poll_build(build.build_id, 0, "poll")["status"] == "failed"
+        failed = harness.container.repository.get_build(build.build_id)
+        assert failed is not None and failed.error_detail is not None
+        detail = failed.error_detail
+        assert detail["code"] == "COMPOSE_CONFIG_ERROR"
+        assert detail["subcode"] == expected_subcode
+        assert detail["recognized"] is True
+        assert detail["suggested_base_images"][0] == expected_top_image
+        assert expected_top_image in detail["remediation"]
+        assert expected_substring in detail["remediation"]
+        if expected_subcode == "EMPTY_BASE_IMAGE_ARG":
+            assert detail["console_line"] == 3

@@ -31,6 +31,7 @@ from orchestrator.jenkins_diagnostics import (
     DEFAULT_EXCERPT_MAX_CHARS,
     DEFAULT_SUMMARY_MAX_CHARS,
     failure_logs_payload,
+    redact_console,
     structured_failure,
     FAILURE_SITE_PRECHECK,
     FAILURE_SITE_VALIDATING,
@@ -46,7 +47,7 @@ from orchestrator.naming import NamingError, external_namespace, is_docker_repos
 from orchestrator.registry import DockerRegistrySynchronizer, RegistrySyncError
 from orchestrator.services import BuildInputError, BuildService, NotFoundError
 from orchestrator.templates import TemplateCatalog, TemplateError
-from orchestrator.workspaces import WorkspaceError, WorkspaceStore
+from orchestrator.workspaces import ComposeConfigError, WorkspaceError, WorkspaceStore
 from orchestrator.compose_validator import ComposeEnvironmentValidator, format_validation_error
 from orchestrator.build_resources import build_lease, ResourceConflict
 
@@ -262,7 +263,25 @@ class WorkerRuntime:
                 build = self.builds.transition(build_id, BuildStatus.VALIDATING)
 
             if build.status is BuildStatus.VALIDATING:
-                runtime_compose = self._workspace_compose(build, compose)
+                try:
+                    runtime_compose = self._workspace_compose(build, compose)
+                except ComposeConfigError as exc:
+                    if not getattr(exc, "raw_log_excerpt", None):
+                        config_path = getattr(exc, "config_path", None) or "compose"
+                        exc.raw_log_excerpt = f"[validating] {config_path}: {redact_console(str(exc), self._jenkins_sensitive_values(build))}"
+                    raise
+                except WorkspaceError as exc:
+                    msg = redact_console(str(exc), self._jenkins_sensitive_values(build))
+                    raise BuildInputError(
+                        msg,
+                        error_detail={
+                            "code": "COMPOSE_CONFIG_ERROR",
+                            "subcode": "INVALID_COMPOSE_CONFIG",
+                            "failure_site": "validating",
+                            "build_id": build_id,
+                        },
+                        raw_log_excerpt=f"[validating] compose: {msg}",
+                    ) from exc
                 # Use _application() to get snapshot environment (via build_resources if ownership_version==1)
                 app_with_snapshot = self._application(build)
                 application_environment = self.builds.application_service.secret_box.decrypt_environment(app_with_snapshot.environment_ciphertext)
@@ -274,7 +293,11 @@ class WorkerRuntime:
                     error_detail["failure_site"] = "validating"
                     error_detail["build_id"] = build_id
                     summary = error_detail.get("summary", "Compose配置缺失必需的环境变量")
-                    raise BuildInputError(summary, error_detail=error_detail)
+                    raise BuildInputError(
+                        summary,
+                        error_detail=error_detail,
+                        raw_log_excerpt=f"[validating] services.environment: {summary}",
+                    )
                 
                 runtime_compose = self._resolve_application_environment(runtime_compose, application_environment)
                 self._validate_source_compose(runtime_compose)
@@ -292,13 +315,24 @@ class WorkerRuntime:
                         # DockerServiceError可能携带error_detail（如external stateful endpoint）
                         # 确保error_detail被保留并enriched
                         error_detail = getattr(exc, "error_detail", None)
+                        raw_excerpt = getattr(exc, "raw_log_excerpt", None)
                         if error_detail:
-                            error_detail["failure_site"] = "validating"
-                            error_detail["build_id"] = build_id
-                            raise BuildInputError(str(exc), error_detail=error_detail) from exc
+                            detail = {**error_detail, "failure_site": "validating", "build_id": build_id}
+                            raise BuildInputError(str(exc), error_detail=detail, raw_log_excerpt=raw_excerpt) from exc
                         raise
                     if any(len(f"{build.build_id}-{name}") > 128 for name in compose["services"]):
-                        raise BuildInputError("Build-exclusive image tags must fit Docker's 128-character limit")
+                        msg = "Build-exclusive image tags must fit Docker's 128-character limit"
+                        raise BuildInputError(
+                            msg,
+                            error_detail={
+                                "code": "COMPOSE_CONFIG_ERROR",
+                                "subcode": "INVALID_COMPOSE_CONFIG",
+                                "config_path": "services",
+                                "failure_site": "validating",
+                                "build_id": build_id,
+                            },
+                            raw_log_excerpt=f"[validating] services: {msg}",
+                        )
                 dockerfile_warnings = self._workspace_dockerfile_warnings(build, runtime_compose)
                 if dockerfile_warnings:
                     warnings.extend(dockerfile_warnings)
@@ -309,7 +343,18 @@ class WorkerRuntime:
                     )
                 build_source = self.workspace.build_source(compose)
                 if build_source == "git" and not app.repository_url and any(service.get("build") is not None for service in compose["services"].values()):
-                    raise BuildInputError("A repository_url is required for git builds; use x-orchestrator-build-source: workspace for uploaded sources")
+                    msg = "A repository_url is required for git builds; use x-orchestrator-build-source: workspace for uploaded sources"
+                    raise BuildInputError(
+                        msg,
+                        error_detail={
+                            "code": "COMPOSE_CONFIG_ERROR",
+                            "subcode": "INVALID_COMPOSE_CONFIG",
+                            "config_path": "x-orchestrator-build-source",
+                            "failure_site": "validating",
+                            "build_id": build_id,
+                        },
+                        raw_log_excerpt=f"[validating] x-orchestrator-build-source: {msg}",
+                    )
                 self.builds.record_event(app.appid, build_id, "build.compose_validated", "Build compose input validated")
                 git_ref = build.git_ref
                 gitlab = self._gitlab_adapter()
@@ -893,30 +938,62 @@ class WorkerRuntime:
         try:
             DockerSwarmAdapter.validate_compose(runtime_compose, require_images=False)
         except DockerServiceError as exc:
-            raise BuildInputError(str(exc)) from exc
+            error_detail = getattr(exc, "error_detail", None)
+            if isinstance(error_detail, dict):
+                error_detail = {**error_detail, "failure_site": "validating"}
+            raise BuildInputError(
+                str(exc),
+                error_detail=error_detail,
+                raw_log_excerpt=getattr(exc, "raw_log_excerpt", None),
+            ) from exc
 
     @staticmethod
     def _validate_compose_structure(compose: Any) -> None:
         if not isinstance(compose, Mapping):
-            raise BuildInputError("Build compose document must be a mapping")
+            msg = "Build compose document must be a mapping"
+            raise BuildInputError(
+                msg,
+                error_detail={"code": "COMPOSE_CONFIG_ERROR", "subcode": "INVALID_COMPOSE_CONFIG", "config_path": "compose"},
+                raw_log_excerpt=f"[validating] compose: {msg}",
+            )
         services = compose.get("services")
         if not isinstance(services, Mapping) or not services:
-            raise BuildInputError("Build compose document must contain services")
+            msg = "Build compose document must contain services"
+            raise BuildInputError(
+                msg,
+                error_detail={"code": "COMPOSE_CONFIG_ERROR", "subcode": "INVALID_COMPOSE_CONFIG", "config_path": "services"},
+                raw_log_excerpt=f"[validating] services: {msg}",
+            )
         if not all(isinstance(name, str) and isinstance(service, Mapping) for name, service in services.items()):
-            raise BuildInputError("Build compose services must be named mappings")
+            msg = "Build compose services must be named mappings"
+            raise BuildInputError(
+                msg,
+                error_detail={"code": "COMPOSE_CONFIG_ERROR", "subcode": "INVALID_COMPOSE_CONFIG", "config_path": "services"},
+                raw_log_excerpt=f"[validating] services: {msg}",
+            )
 
     @staticmethod
     def _validate_deployment_compose(compose: Any, *, source_compose: Any | None = None) -> None:
-        WorkerRuntime._validate_compose_structure(compose)
+        try:
+            WorkerRuntime._validate_compose_structure(compose)
+        except BuildInputError as exc:
+            raise BuildInputError(str(exc), raw_log_excerpt=getattr(exc, "raw_log_excerpt", None)) from exc
         services = compose["services"]
         if not all(isinstance(service.get("image"), str) and service["image"].strip() for service in services.values()):
-            raise BuildInputError("Jenkins deployment compose services must define images")
+            msg = "Jenkins deployment compose services must define images"
+            raise BuildInputError(
+                msg,
+                raw_log_excerpt=f"[validating] services: {msg}",
+            )
         try:
             DockerSwarmAdapter.validate_compose(compose)
             if source_compose is not None:
                 WorkerRuntime._validate_artifact_topology(source_compose, compose)
         except DockerServiceError as exc:
-            raise BuildInputError(str(exc)) from exc
+            raise BuildInputError(
+                str(exc),
+                raw_log_excerpt=getattr(exc, "raw_log_excerpt", None) or f"[validating] {exc}",
+            ) from exc
 
     @staticmethod
     def _resolve_application_environment(compose: Any, environment: Mapping[str, str]) -> dict[str, Any]:
@@ -940,7 +1017,20 @@ class WorkerRuntime:
             try:
                 entries = DockerSwarmAdapter._environment(raw_environment)
             except DockerServiceError as exc:
-                raise BuildInputError(str(exc)) from exc
+                safe_service = service_name if isinstance(service_name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", service_name) else None
+                config_path = f"services.{safe_service}.environment" if safe_service else "environment"
+                detail: dict[str, Any] = {
+                    "code": "COMPOSE_CONFIG_ERROR",
+                    "subcode": "INVALID_COMPOSE_CONFIG",
+                    "config_path": config_path,
+                }
+                if safe_service:
+                    detail["service"] = safe_service
+                raise BuildInputError(
+                    str(exc),
+                    error_detail=detail,
+                    raw_log_excerpt=f"[validating] {config_path}: {exc}",
+                ) from exc
             service_environment: dict[str, str] = {}
             for entry in entries:
                 key, value = entry.split("=", 1)
@@ -952,29 +1042,47 @@ class WorkerRuntime:
                     operator = match.group("operator")
                     default = match.group("default") or ""
 
-                    def required_error(*, empty: bool) -> None:
+                    def required_error(*, empty: bool, include_hint: bool = True) -> None:
                         reason = "requires a non-empty" if empty else "references missing"
                         message = (
                             f"Compose service {_service} environment {_key} "
                             f"{reason} application variable {variable}"
                         )
                         # Compose-authored hint only; never append decrypted values.
-                        if operator in {"?", ":?"} and default.strip():
+                        if include_hint and operator in {"?", ":?"} and default.strip():
                             hint = default.strip()
                             if len(hint) > 200:
                                 hint = hint[:200] + "…"
                             message = f"{message}: {hint}"
-                        raise BuildInputError(message)
+                        safe_svc = _service if isinstance(_service, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", _service) else "service"
+                        raise BuildInputError(
+                            message,
+                            error_detail={
+                                "code": "COMPOSE_CONFIG_ERROR",
+                                "subcode": "MISSING_ENVIRONMENT_VARIABLES",
+                                "missing_variables": [
+                                    {
+                                        "name": variable,
+                                        "reason": "empty" if empty else "missing",
+                                        "operator": operator,
+                                        "locations": [
+                                            {
+                                                "service": _service,
+                                                "environment_key": _key,
+                                                "config_path": f"services.{_service}.environment",
+                                            }
+                                        ],
+                                    }
+                                ],
+                                "check_scope": "services.environment",
+                            },
+                            raw_log_excerpt=f"[validating] services.{safe_svc}.environment: {variable} is {'empty' if empty else 'missing'}",
+                        )
 
                     if variable not in environment:
                         if operator in {"-", ":-"}:
                             return default
-                        if operator in {"?", ":?"}:
-                            required_error(empty=False)
-                        raise BuildInputError(
-                            f"Compose service {_service} environment {_key} "
-                            f"references missing application variable {variable}"
-                        )
+                        required_error(empty=False, include_hint=operator in {"?", ":?"})
                     value_from_app = environment[variable]
                     if operator in {":-", ":?"} and not value_from_app:
                         if operator == ":-":
@@ -1002,33 +1110,37 @@ class WorkerRuntime:
         source_services = source_compose["services"]
         artifact_services = artifact_compose["services"]
         if set(source_services) != set(artifact_services):
-            raise BuildInputError("Jenkins deployment artifact changed the Compose service topology")
+            msg = "Jenkins deployment artifact changed the Compose service topology"
+            raise BuildInputError(msg, raw_log_excerpt=f"[validating] {msg}")
         source_volumes = source_compose.get("volumes")
         artifact_volumes = artifact_compose.get("volumes")
         if ({} if source_volumes is None else source_volumes) != (
             {} if artifact_volumes is None else artifact_volumes
         ):
-            raise BuildInputError(
+            msg = (
                 "Jenkins deployment artifact changed top-level volumes; "
                 "the final artifact must preserve the source Compose volume declarations"
             )
+            raise BuildInputError(msg, raw_log_excerpt=f"[validating] {msg}")
         for name, source_service in source_services.items():
             source_ports = DockerSwarmAdapter._ports(source_service.get("ports"))
             artifact_ports = DockerSwarmAdapter._ports(artifact_services[name].get("ports"))
             if source_ports != artifact_ports:
-                raise BuildInputError(
+                msg = (
                     f"Jenkins deployment artifact changed ports for service {name}; "
                     "the final artifact must preserve the source Compose port mappings"
                 )
+                raise BuildInputError(msg, raw_log_excerpt=f"[validating] {msg}")
             source_mounts = source_service.get("volumes")
             artifact_mounts = artifact_services[name].get("volumes")
             if ([] if source_mounts is None else source_mounts) != (
                 [] if artifact_mounts is None else artifact_mounts
             ):
-                raise BuildInputError(
+                msg = (
                     f"Jenkins deployment artifact changed volumes for service {name}; "
                     "the final artifact must preserve the source Compose mount definitions"
                 )
+                raise BuildInputError(msg, raw_log_excerpt=f"[validating] {msg}")
 
     def _jenkins_sensitive_values(self, build: BuildJob) -> list[str]:
         app = self._application(build)
@@ -1167,6 +1279,78 @@ class WorkerRuntime:
                 )
         return warnings
 
+    def _suggested_base_images(
+        self,
+        *,
+        base_image: str | None = None,
+        arg_name: str | None = None,
+    ) -> list[str]:
+        list_fn = getattr(self.repository, "list_base_images", None)
+        if not callable(list_fn):
+            return []
+        try:
+            synced = sorted(
+                {
+                    img.harbor_reference
+                    for img in list_fn()
+                    if getattr(img, "status", None) == "synced"
+                    and isinstance(getattr(img, "harbor_reference", None), str)
+                    and "/boot-images/" in img.harbor_reference
+                }
+            )
+        except Exception:
+            return []
+        if not synced:
+            return []
+
+        family = ""
+        preferred_mm = ""
+        if isinstance(base_image, str) and base_image.strip():
+            repo_part, _, tag_part = base_image.strip().split("@", 1)[0].rpartition(":")
+            if not repo_part:
+                repo_part, tag_part = base_image.strip().split("@", 1)[0], ""
+            family = repo_part.rsplit("/", 1)[-1].lower()
+            mm_match = re.match(r"^(\d+\.\d+)", tag_part)
+            if mm_match:
+                preferred_mm = mm_match.group(1)
+        elif isinstance(arg_name, str) and arg_name.strip():
+            lowered = arg_name.lower()
+            for token, mapped in (
+                ("python", "python"),
+                ("node", "node"),
+                ("golang", "golang"),
+                ("nginx", "nginx"),
+                ("redis", "redis"),
+                ("mysql", "mysql"),
+                ("postgres", "postgres"),
+                ("mongo", "mongo"),
+                ("java", "eclipse-temurin"),
+                ("jdk", "eclipse-temurin"),
+            ):
+                if token in lowered:
+                    family = mapped
+                    break
+
+        if family:
+            matched = []
+            for ref in synced:
+                repo_part = ref.split("@", 1)[0].rpartition(":")[0] or ref
+                ref_name = repo_part.rsplit("/", 1)[-1].lower()
+                if ref_name == family or family in ref_name:
+                    matched.append(ref)
+            if matched:
+                if preferred_mm:
+                    matched.sort(
+                        key=lambda r: (
+                            0 if f":{preferred_mm}" in r else 1,
+                            r,
+                        )
+                    )
+                else:
+                    matched.sort()
+                return matched[:5]
+        return sorted(set(synced))[:5]
+
     def _jenkins_failure_diagnostic(self, build: BuildJob, number: int, result: str | None):
         """Return (message, error_detail, raw_log_excerpt, failure_logs) for a Jenkins failure."""
         message = f"Jenkins build finished with {result or 'unknown result'}；Jenkins #{number}"
@@ -1198,6 +1382,20 @@ class WorkerRuntime:
             harbor_host = self._harbor_registry_host()
             if harbor_host:
                 detail["harbor_registry"] = harbor_host
+            from orchestrator.error_classification import infer_error_from_evidence
+
+            inferred = infer_error_from_evidence(
+                diagnostic.reason,
+                diagnostic.raw_log_excerpt,
+                harbor_registry=harbor_host,
+            )
+            if isinstance(inferred, dict) and inferred.get("subcode") in {"EMPTY_BASE_IMAGE_ARG", "BASE_IMAGE_PULL_FAILED"}:
+                suggestions = self._suggested_base_images(
+                    base_image=inferred.get("base_image"),
+                    arg_name=inferred.get("base_image_arg"),
+                )
+                if suggestions:
+                    detail["suggested_base_images"] = suggestions
             logs = failure_logs_payload(
                 source="jenkins_console",
                 raw_log_excerpt=diagnostic.raw_log_excerpt,
@@ -1255,7 +1453,15 @@ class WorkerRuntime:
         failure_site = self._infer_failure_site(current, exc)
         fail_kwargs = {"failure_site": failure_site, "exception": exc}
         if isinstance(error_detail, dict):
-            fail_kwargs["error_detail"] = {**error_detail, "failure_site": error_detail.get("failure_site") or failure_site}
+            detail_payload = {
+                **error_detail,
+                "failure_site": error_detail.get("failure_site") or failure_site,
+            }
+            detail_payload.setdefault("build_id", current.build_id)
+            detail_payload.setdefault("source", detail_payload["failure_site"])
+            if current.status is not None:
+                detail_payload.setdefault("stage", current.status.value)
+            fail_kwargs["error_detail"] = detail_payload
             # Use Chinese summary from error_detail as top-level error message if available
             if "summary" in error_detail and error_detail["summary"]:
                 report = error_detail["summary"]

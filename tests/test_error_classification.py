@@ -386,3 +386,139 @@ def test_enrich_dynamic_route_error_codes_and_sanitization(subcode: str, expecte
     assert "http_status" not in unsafe
     assert "probe_error_type" not in unsafe
     assert "secret" not in unsafe["summary"]
+
+
+def test_enrich_compose_validation_subcodes_and_sanitization():
+    port_err = enrich_error_detail(
+        {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "UNSUPPORTED_PORT_BINDING",
+            "service": "mysql",
+            "config_path": "services.mysql.ports",
+        }
+    )
+    assert port_err["recognized"] is True
+    assert port_err["category"] == "configuration_error"
+    assert port_err["responsible_party"] == "application_developer"
+    assert port_err["user_action_required"] is True
+    assert "mysql" in port_err["summary"]
+    assert "127.0.0.1:" in port_err["remediation"]
+
+    field_err = enrich_error_detail(
+        {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "UNSUPPORTED_COMPOSE_FIELD",
+            "service": "api",
+            "config_path": "services.api.env_file",
+            "compose_fields": ["env_file"],
+        }
+    )
+    assert field_err["recognized"] is True
+    assert field_err["responsible_party"] == "application_developer"
+    assert "env_file" in field_err["summary"]
+    assert "env_file" in field_err["remediation"]
+
+    invalid_err = enrich_error_detail(
+        {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "INVALID_COMPOSE_CONFIG",
+            "service": "api",
+            "config_path": "services.api.working_dir",
+        }
+    )
+    assert invalid_err["recognized"] is True
+    assert invalid_err["responsible_party"] == "application_developer"
+    assert "working_dir" in invalid_err["summary"]
+
+    unsafe = enrich_error_detail(
+        {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "UNSUPPORTED_COMPOSE_FIELD",
+            "service": "bad service=MY_SECRET",
+            "config_path": "services.bad/secret?token=1",
+            "compose_fields": ["env_file", "token=SECRET_XYZ"],
+        }
+    )
+    assert unsafe["compose_fields"] == ["env_file"]
+    assert "MY_SECRET" not in unsafe["summary"]
+    assert "SECRET_XYZ" not in unsafe["summary"]
+    assert "token=1" not in unsafe["summary"]
+
+
+def test_enrich_infers_unsupported_port_binding_from_evidence():
+    raw = "[validating] services.mysql.ports: Compose host-IP and port-range bindings are not supported for Swarm services (127.0.0.1:3306:3306)"
+    enriched = enrich_error_detail({"failure_site": "validating"}, evidence_texts=[raw])
+    assert enriched["code"] == "COMPOSE_CONFIG_ERROR"
+    assert enriched["subcode"] == "UNSUPPORTED_PORT_BINDING"
+    assert enriched["recognized"] is True
+    assert enriched["service"] == "mysql"
+    assert enriched["config_path"] == "services.mysql.ports"
+    assert enriched["responsible_party"] == "application_developer"
+    assert enriched["user_action_required"] is True
+
+
+def test_enrich_infers_empty_base_image_arg_and_sanitizes_suggestions():
+    raw = (
+        "#1 WARN: InvalidDefaultArgInFrom: Default value for ARG ${NODE_BASE_IMAGE} results in empty or invalid base image name (line 3)\n"
+        "ERROR: failed to build: failed to solve: base name (${NODE_BASE_IMAGE}) should not be blank"
+    )
+    enriched = enrich_error_detail(
+        {
+            "failure_site": "jenkins",
+            "stage": "Build And Push",
+            "suggested_base_images": [
+                "harbor.1oa.com.cn/boot-images/node:20.18.1-alpine3.20",
+                "https://user:secret@evil.example/boot-images/node:20?token=xyz",
+            ],
+        },
+        evidence_texts=[raw],
+    )
+    assert enriched["code"] == "COMPOSE_CONFIG_ERROR"
+    assert enriched["subcode"] == "EMPTY_BASE_IMAGE_ARG"
+    assert enriched["recognized"] is True
+    assert enriched["category"] == "configuration_error"
+    assert enriched["responsible_party"] == "application_developer"
+    assert enriched["user_action_required"] is True
+    assert enriched["base_image_arg"] == "NODE_BASE_IMAGE"
+    assert enriched["suggested_base_images"] == ["harbor.1oa.com.cn/boot-images/node:20.18.1-alpine3.20"]
+    assert "NODE_BASE_IMAGE" in enriched["summary"]
+    assert "build.args" in enriched["remediation"]
+    assert "harbor.1oa.com.cn/boot-images/node:20.18.1-alpine3.20" in enriched["remediation"]
+    assert "secret" not in enriched["remediation"]
+
+    unsafe = enrich_error_detail(
+        {
+            "code": "COMPOSE_CONFIG_ERROR",
+            "subcode": "EMPTY_BASE_IMAGE_ARG",
+            "base_image_arg": "BAD=SECRET_123",
+            "suggested_base_images": ["docker.io/library/node:20"],
+        }
+    )
+    assert "base_image_arg" not in unsafe
+    assert "suggested_base_images" not in unsafe
+    assert "SECRET_123" not in unsafe["summary"]
+
+
+def test_enrich_base_image_pull_failed_includes_proxy_and_build_args_guidance():
+    raw = (
+        "#2 [auth] dockerhub-proxy/library/python:pull library/python:pull token for harbor.1oa.com.cn\n"
+        "#3 [internal] load metadata for docker.io/library/python:3.12-slim-bookworm\n"
+        "#3 ERROR: docker.io/library/python:3.12-slim-bookworm: not found\n"
+        "2 | >>> FROM ${APPS_PYTHON_BASE_IMAGE}\n"
+        "ERROR: failed to build: failed to solve: python:3.12-slim-bookworm: failed to resolve source metadata for docker.io/library/python:3.12-slim-bookworm: docker.io/library/python:3.12-slim-bookworm: not found"
+    )
+    enriched = enrich_error_detail(
+        {
+            "failure_site": "jenkins",
+            "stage": "Build And Push",
+            "harbor_registry": "harbor.1oa.com.cn",
+            "suggested_base_images": ["harbor.1oa.com.cn/boot-images/python:3.12.8-slim-bookworm"],
+        },
+        evidence_texts=[raw],
+    )
+    assert enriched["code"] == "COMPOSE_CONFIG_ERROR"
+    assert enriched["subcode"] == "BASE_IMAGE_PULL_FAILED"
+    assert enriched["base_image"] == "docker.io/library/python:3.12-slim-bookworm"
+    assert "dockerhub-proxy" in enriched["remediation"]
+    assert "build.args" in enriched["remediation"]
+    assert "harbor.1oa.com.cn/boot-images/python:3.12.8-slim-bookworm" in enriched["remediation"]

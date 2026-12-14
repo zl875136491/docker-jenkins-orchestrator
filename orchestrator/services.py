@@ -46,10 +46,19 @@ class NotFoundError(LookupError):
 
 class BuildInputError(ValueError):
     """Base class for build input validation errors."""
-    
-    def __init__(self, message: str, *, error_detail: dict[str, Any] | None = None) -> None:
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_detail: dict[str, Any] | None = None,
+        raw_log_excerpt: str | None = None,
+        failure_logs: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_detail = error_detail
+        self.raw_log_excerpt = raw_log_excerpt
+        self.failure_logs = failure_logs
 
 
 class InvalidBuildTransition(ValueError):
@@ -483,13 +492,27 @@ class BuildService:
         app = self.application_service.get_record(appid)
         if not isinstance(app.compose, Mapping):
             raise BuildInputError(
-                "A user-provided Docker Compose document with services is required before creating a build"
+                "A user-provided Docker Compose document with services is required before creating a build",
+                error_detail={
+                    "code": "COMPOSE_CONFIG_ERROR",
+                    "subcode": "INVALID_COMPOSE_CONFIG",
+                    "config_path": "services",
+                    "failure_site": "precheck",
+                },
             )
         services = app.compose.get("services")
         if not isinstance(services, Mapping) or not services or not all(
             isinstance(name, str) and isinstance(service, Mapping) for name, service in services.items()
         ):
-            raise BuildInputError("A user-provided Docker Compose document with services is required before creating a build")
+            raise BuildInputError(
+                "A user-provided Docker Compose document with services is required before creating a build",
+                error_detail={
+                    "code": "COMPOSE_CONFIG_ERROR",
+                    "subcode": "INVALID_COMPOSE_CONFIG",
+                    "config_path": "services",
+                    "failure_site": "precheck",
+                },
+            )
         
         from orchestrator.route_checks import BUILD_GATE_ERROR, DYNAMIC_ROLE, RouteCheckInputError
 
@@ -656,7 +679,8 @@ class BuildService:
             if safe_raw_log:
                 safe_failure_logs["raw_log_excerpt"] = safe_raw_log
         elif safe_raw_log:
-            safe_failure_logs = {"source": "jenkins_console", "raw_log_excerpt": safe_raw_log, "summary": safe_message}
+            source = failure_site or (error_detail.get("source") if isinstance(error_detail, dict) else None) or "jenkins_console"
+            safe_failure_logs = {"source": source, "raw_log_excerpt": safe_raw_log, "summary": safe_message}
 
         fields: dict[str, Any] = {"error": safe_message, "stage": "failed"}
         if error_detail is not None:

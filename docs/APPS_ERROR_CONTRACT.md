@@ -50,9 +50,9 @@ def render_failure(build: dict) -> dict:
 | `summary` | 中文摘要 |
 | `remediation` | 中文修复建议 |
 | `action_guidance` | 下一步动作说明 |
-| `service` / `config_path` | 相关服务与 Compose 路径（若有） |
+| `service` / `config_path` / `compose_fields` | 相关服务、Compose 路径与不受支持字段列表（若有） |
 | `build_context_path` / `dockerfile_path` | 缺失路径（若有） |
-| `base_image` | 拉取失败的镜像引用（若有） |
+| `base_image` / `base_image_arg` / `suggested_base_images` | 拉取失败的基础镜像、为空的 `ARG` 名称以及平台当前已同步的 `boot-images` 替换建议列表（若有） |
 | `route_path` / `http_status` / `probe_error_type` | 动态路由探针失败的路径、HTTP 状态码与探针错误类型（若有） |
 | `missing_variables` | 仅 `MISSING_ENVIRONMENT_VARIABLES` |
 | `failure_site` / `stage` / `jenkins_build_number` / `cause` / `location` | 现场上下文（若有） |
@@ -66,9 +66,13 @@ def render_failure(build: dict) -> dict:
 | `COMPOSE_CONFIG_ERROR` | `MISSING_ENVIRONMENT_VARIABLES` | application_developer | 是 | 打开 `application_variables_required` / `UPDATE_APPLICATION_CONFIGURATION` |
 | `COMPOSE_CONFIG_ERROR` | `INVALID_STATEFUL_ENDPOINT` | application_developer | 是 | 提示修正连接串格式 |
 | `COMPOSE_CONFIG_ERROR` | `UNSUPPORTED_GIT_BIND_MOUNT` | application_developer | 是 | 改为 Dockerfile `COPY` 或命名卷 |
+| `COMPOSE_CONFIG_ERROR` | `UNSUPPORTED_PORT_BINDING` | application_developer | 是 | 提示移除宿主机 IP 绑定（如 `127.0.0.1:`）或端口范围语法 |
+| `COMPOSE_CONFIG_ERROR` | `UNSUPPORTED_COMPOSE_FIELD` | application_developer | 是 | 提示移除或替换不受支持的 Compose 字段（如 `env_file`、`network_mode`、`container_name` 等） |
+| `COMPOSE_CONFIG_ERROR` | `INVALID_COMPOSE_CONFIG` | application_developer | 是 | 提示结合 `config_path` 与 `raw_log_excerpt` 修正无效 Compose 配置 |
 | `COMPOSE_CONFIG_ERROR` | `MISSING_BUILD_CONTEXT` | application_developer | 是 | 修正 `build.context` 或补齐目录；展示 `raw_log_excerpt` |
 | `COMPOSE_CONFIG_ERROR` | `MISSING_DOCKERFILE` | application_developer | 是 | 修正 `build.dockerfile` 或补齐文件 |
-| `COMPOSE_CONFIG_ERROR` | `BASE_IMAGE_PULL_FAILED` | application_developer | 是 | 提示改用平台 Harbor `boot-images` 基础镜像或修正镜像标签 |
+| `COMPOSE_CONFIG_ERROR` | `EMPTY_BASE_IMAGE_ARG` | application_developer | 是 | 在 `Dockerfile` 中直接为该 `ARG` 设置 `suggested_base_images` 默认值（勿仅配置 `build.args`） |
+| `COMPOSE_CONFIG_ERROR` | `BASE_IMAGE_PULL_FAILED` | application_developer | 是 | 直接在 `Dockerfile` 中改用 `suggested_base_images`（Harbor `boot-images`）；勿仅配置 `build.args` |
 | `INFRASTRUCTURE_ERROR` | `BUILDER_PROXY_UNREACHABLE` | platform | 否 | 提示平台构建机网络代理不可达，联系平台排查；若有外部基础镜像也可改用 Harbor |
 | `INFRASTRUCTURE_ERROR` | `REGISTRY_UNREACHABLE` | platform | 否 | 提示平台镜像仓库访问或证书异常，联系平台排查 |
 | `DYNAMIC_ROUTE_ERROR` | `ROUTE_ASSERTION_FAILED` | application_developer | 是 | 提示结合 `probe_result`、`dynamic_report_text` 与 `raw_log_excerpt` 修复路由实现 |
