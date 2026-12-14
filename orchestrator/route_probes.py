@@ -48,7 +48,8 @@ _HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 _COMMON_FIELDS = {"protocol", "path", "service_name", "target_port", "headers", "body", "assertions"}
 _HTTP_FIELDS = _COMMON_FIELDS | {"method", "query_params"}
 _GRPC_FIELDS = _COMMON_FIELDS | {"method", "query_params", "body_base64", "descriptor_set_base64", "reflection"}
-_ASSERTION_FIELDS = {"expected_headers", "body_equals", "body_contains", "json_equals", "json_contains", "json_path_equals"}
+_BODY_ASSERTION_FIELDS = {"body_equals", "body_contains", "json_equals", "json_contains", "json_path_equals"}
+_ASSERTION_FIELDS = {"expected_headers", *_BODY_ASSERTION_FIELDS}
 _FORBIDDEN_HEADERS = {
     "host", "connection", "content-length", "transfer-encoding", "upgrade",
     "proxy-authorization", "proxy-connection", "te", "trailer",
@@ -494,6 +495,7 @@ class ProbeClient:
         transport: httpx.BaseTransport | None = None,
         client_factory: Callable[..., httpx.Client] = httpx.Client,
         grpc_channel_factory: Callable[[ProbeEndpoint, tuple[tuple[str, Any], ...]], Any] | None = None,
+        allow_truncated_without_body_assertions: bool = False,
     ) -> None:
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("Probe timeout must be positive and finite")
@@ -504,6 +506,7 @@ class ProbeClient:
         self.transport = transport
         self.client_factory = client_factory
         self.grpc_channel_factory = grpc_channel_factory
+        self.allow_truncated_without_body_assertions = bool(allow_truncated_without_body_assertions)
 
     def run(self, payload: Mapping[str, Any], *, require_route: str, endpoints: list[ProbeEndpoint]) -> dict[str, Any]:
         try:
@@ -599,8 +602,10 @@ class ProbeClient:
         errors = _assert_response(payload["assertions"], text, decoded_json, json_available=json_available, headers=response_headers)
         if status not in payload["assertions"]["expected_status_list"]:
             errors.insert(0, "HTTP response status assertion failed")
+        has_body_assertions = any(field in payload["assertions"] for field in _BODY_ASSERTION_FIELDS)
+        oversized_failure = oversized and (not self.allow_truncated_without_body_assertions or has_body_assertions)
         result: dict[str, Any] = {
-            "passed": not errors and not oversized,
+            "passed": not errors and not oversized_failure,
             "response": {
                 "status_code": status, "headers": _headers_for_result(response_headers, secrets),
                 "body": _redact_text(text, secrets), "body_bytes": len(body), "truncated": oversized,
@@ -609,7 +614,7 @@ class ProbeClient:
         }
         if json_available:
             result["response"]["json"] = _redact_json(decoded_json, secrets)
-        if oversized:
+        if oversized_failure:
             result.update(error_type="response_too_large", error="HTTP response exceeded the configured size limit")
         elif errors:
             result.update(error_type="assertion_failed", error="HTTP response did not satisfy probe assertions")

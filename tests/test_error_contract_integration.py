@@ -442,3 +442,66 @@ def test_queued_build_query_error_detail_null(client, container):
     
     # error_detail should be null for non-failed builds
     assert data.get("error_detail") is None or data["error_detail"] == {}
+
+
+def test_http_worker_host_ip_port_binding_reports_structured_error_and_raw_excerpt(client, container):
+    """End-to-end: 127.0.0.1:3306:3306 returns COMPOSE_CONFIG_ERROR/UNSUPPORTED_PORT_BINDING + raw_log_excerpt."""
+    compose = {
+        "services": {
+            "mysql": {
+                "build": {"context": "./mysql", "dockerfile": "Dockerfile"},
+                "ports": ["127.0.0.1:3306:3306"],
+                "volumes": ["mysql_data:/var/lib/mysql"],
+            }
+        },
+        "volumes": {"mysql_data": None},
+    }
+    container.applications.create_app(
+        UserAppCreate(
+            appid="APP-HOST-IP-PORT-1",
+            name="Host IP Port Test",
+            compose=compose,
+            repository_url="https://github.com/test/repo.git",
+            require_route="/health",
+            environment={},
+        )
+    )
+    prepare_static_pass(container, "APP-HOST-IP-PORT-1")
+
+    create_resp = client.post("/api/v1/jenkins/build_create/APP-HOST-IP-PORT-1", json={})
+    assert create_resp.status_code == 202
+    build_id = create_resp.json()["build_id"]
+
+    runtime = WorkerRuntime(
+        container.settings,
+        repository=container.repository,
+        build_service=container.builds,
+        catalog=container.catalog,
+        jenkins=FakeJenkins([], build=None),
+        gitlab=FakeGitLab("a" * 40),
+        docker_services=FakeDockerServices(None),
+        poll_scheduler=lambda *args: None,
+        route_checks=container.route_checks,
+        dynamic_checks=None,
+    )
+    result = runtime.start_build(build_id, "task-host-ip")
+    assert result["status"] == "failed"
+
+    info_resp = client.get(f"/api/v1/jenkins/build_info/{build_id}")
+    assert info_resp.status_code == 200
+    data = info_resp.json()
+    assert data["status"] == "failed"
+    assert data["failure_site"] == "validating"
+    assert "mysql" in data["error"]
+    assert "请联系平台排查" not in data["error"]
+    detail = data["error_detail"]
+    assert detail["code"] == "COMPOSE_CONFIG_ERROR"
+    assert detail["subcode"] == "UNSUPPORTED_PORT_BINDING"
+    assert detail["recognized"] is True
+    assert detail["category"] == CONFIG_ERROR
+    assert detail["responsible_party"] == APP_DEV
+    assert detail["user_action_required"] is True
+    assert detail["service"] == "mysql"
+    assert detail["config_path"] == "services.mysql.ports"
+    assert "127.0.0.1:3306:3306" in (data.get("raw_log_excerpt") or "")
+    assert "127.0.0.1:3306:3306" in ((data.get("failure_logs") or {}).get("raw_log_excerpt") or "")

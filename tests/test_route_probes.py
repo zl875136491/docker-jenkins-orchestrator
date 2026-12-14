@@ -573,3 +573,38 @@ def test_grpc_secure_scheme_uses_real_tls_and_verifies_server_identity(monkeypat
         assert trusted["response"]["json"]["message"] == "TLS"
     finally:
         server.stop(0).wait(timeout=2)
+
+
+def test_http_large_response_passes_status_only_when_truncated_allowed(http_service):
+    client = ProbeClient(max_response_bytes=128, allow_truncated_without_body_assertions=True)
+    result = client.run(http_payload(), require_route="/large", endpoints=[http_service.endpoint])
+    assert result["passed"] is True
+    assert result["response"]["status_code"] == 200
+    assert result["response"]["body_bytes"] == 128
+    assert result["response"]["truncated"] is True
+
+
+def test_http_large_response_still_fails_when_body_or_json_assertion_present(http_service):
+    client = ProbeClient(max_response_bytes=128, allow_truncated_without_body_assertions=True)
+    result = client.run(
+        http_payload(assertions={"expected_status_list": [200], "body_contains": "x"}),
+        require_route="/large",
+        endpoints=[http_service.endpoint],
+    )
+    assert result["passed"] is False
+    assert result["error_type"] == "response_too_large"
+
+
+def test_http_large_error_status_fails_assertion_when_truncated_allowed():
+    def handle(_request):
+        return httpx.Response(500, stream=httpx.ByteStream(b"err" * 1000))
+
+    client = ProbeClient(
+        max_response_bytes=128,
+        transport=httpx.MockTransport(handle),
+        allow_truncated_without_body_assertions=True,
+    )
+    result = client.run(http_payload(), require_route="/err", endpoints=[ProbeEndpoint("web", "owned.example", 80)])
+    assert result["passed"] is False
+    assert result["error_type"] == "assertion_failed"
+    assert result["response"]["status_code"] == 500

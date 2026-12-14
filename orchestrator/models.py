@@ -359,6 +359,7 @@ class BaseImage(DomainModel):
     digest: str | None = None
     status: str = "pending"
     error: str | None = None
+    last_sync_error: str | None = None
     synced_at: datetime | None = None
     updated_at: datetime = Field(default_factory=utc_now)
 

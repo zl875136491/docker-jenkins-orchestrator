@@ -1191,3 +1191,89 @@ def test_grpc_retry_cannot_reinterpret_unchanged_response_bytes_with_replacement
         assert len(calls) == 1
     finally:
         server.stop(0).wait(timeout=2)
+
+
+def test_dynamic_check_passes_for_large_http_200_html_page_without_body_assertions(system_factory):
+    large_html = b"<!DOCTYPE html><html><body>" + (b"<div>NPI</div>" * 90000) + b"</body></html>"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(large_html)))
+            self.end_headers()
+            try:
+                self.wfile.write(large_html)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = {"method": "GET", "query_params": {}, "body": None, "assertions": {"expected_status_list": [200]}}
+        system = system_factory(public_host="127.0.0.1", route="/NPI_KPI/", request=request)
+        point_at_port(system, server.server_port)
+        agent = RecordingAgent()
+        logs = RecordingLogs()
+        dynamic = DynamicCheckService(
+            system.repository,
+            system.dispatcher,
+            system.settings,
+            system.container.route_checks,
+            system.container.builds,
+            system.container.build_resources,
+            executor=agent,
+            log_collector=logs,
+        )
+        result = runtime(system, dynamic).dynamic_route_check(BUILD_ID)
+        assert result["status"] == BuildStatus.SUCCEEDED.value
+        build = system.repository.get_build(BUILD_ID)
+        assert build.dynamic_check_passed is True
+        assert build.dynamic_status == "succeeded"
+        assert build.probe_result["initial"]["response"]["status_code"] == 200
+        assert build.probe_result["initial"]["response"]["truncated"] is True
+        assert build.probe_result["initial"]["response"]["body_bytes"] == system.settings.route_probe_max_response_bytes
+        assert not agent.calls and not logs.calls
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_dynamic_check_failure_persists_recognized_dynamic_route_error_detail(system_factory):
+    system = system_factory(route="/NPI_KPI/")
+    probe = SequenceProbe(
+        {
+            "protocol": "http",
+            "service_name": "web",
+            "path": "/NPI_KPI/",
+            "passed": False,
+            "error_type": "response_too_large",
+            "response": {"status_code": 200, "body_bytes": 65536, "truncated": True},
+        },
+        {
+            "protocol": "http",
+            "service_name": "web",
+            "path": "/NPI_KPI/",
+            "passed": False,
+            "error_type": "assertion_failed",
+            "response": {"status_code": 501, "body_bytes": 0, "truncated": False},
+        },
+    )
+    agent = RecordingAgent({"retry_payload": {"method": "HEAD"}, "report_text": "HEAD unsupported"})
+    result = execute(system, service(system, probe, agent))
+    assert result.status == BuildStatus.FAILED
+    assert result.error_detail is not None
+    assert result.error_detail["code"] == "DYNAMIC_ROUTE_ERROR"
+    assert result.error_detail["subcode"] == "ROUTE_ASSERTION_FAILED"
+    assert result.error_detail["recognized"] is True
+    assert result.error_detail["user_action_required"] is True
+    assert result.error_detail["responsible_party"] == "application_developer"
+    assert result.error_detail["route_path"] == "/NPI_KPI/"
+    assert result.error_detail["http_status"] == 501
+    assert "/NPI_KPI/" in result.error_detail["summary"]
+    assert "501" in result.error_detail["summary"]

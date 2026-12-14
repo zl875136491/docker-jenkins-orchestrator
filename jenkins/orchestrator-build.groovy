@@ -281,8 +281,82 @@ PY
             python3 - <<'PY'
 import json
 import os
+import re
 import subprocess
+import tempfile
 from pathlib import Path
+
+DEFAULT_PIP_INDEX_URL = "https://mirrors.aliyun.com/pypi/simple/"
+_HEREDOC_MARKER = re.compile(r"<<(-?)\\s*(?:'([^']+)'|" + '"([^"]+)"' + r"|([A-Za-z0-9_]+))")
+
+
+def inject_pip_index_url(dockerfile_text, pip_index_url):
+    # Inject default PIP_INDEX_URL per stage because Docker ignores --build-arg
+    # when a user Dockerfile omits `ARG PIP_INDEX_URL`, while ARG avoids baking
+    # mirror settings into the final runtime image ENV.
+    if not pip_index_url:
+        return dockerfile_text
+    if any(ch.isspace() for ch in pip_index_url):
+        raise ValueError("ORCHESTRATOR_PIP_INDEX_URL must not contain whitespace")
+    escape_char = "\\\\"
+    lines = dockerfile_text.splitlines(keepends=True)
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        match = re.match(r"^#\\s*escape\\s*=\\s*(\\S)\\s*$", stripped, re.IGNORECASE)
+        if match:
+            escape_char = match.group(1)
+
+    output = []
+    in_from = False
+    in_continuation = False
+    heredoc_delims = []
+    injected = False
+    for line in lines:
+        if heredoc_delims:
+            output.append(line)
+            delim, strip_tabs = heredoc_delims[0]
+            candidate = line.rstrip("\\r\\n")
+            if strip_tabs:
+                candidate = candidate.lstrip("\\t")
+            if candidate == delim:
+                heredoc_delims.pop(0)
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            output.append(line)
+            continue
+        body = line.rstrip("\\r\\n")
+        trailing = len(body) - len(body.rstrip(escape_char))
+        continues = trailing % 2 == 1
+        if in_from:
+            output.append(line)
+            if not continues:
+                in_from = False
+                if not line.endswith(("\\n", "\\r")):
+                    output.append("\\n")
+                output.append(f"ARG PIP_INDEX_URL={pip_index_url}\\n")
+                injected = True
+            continue
+        if not in_continuation and re.match(r"^\\s*FROM\\s+", line, re.IGNORECASE):
+            output.append(line)
+            if continues:
+                in_from = True
+            else:
+                if not line.endswith(("\\n", "\\r")):
+                    output.append("\\n")
+                output.append(f"ARG PIP_INDEX_URL={pip_index_url}\\n")
+                injected = True
+            continue
+        output.append(line)
+        for dash, sq, dq, bare in _HEREDOC_MARKER.findall(line):
+            heredoc_delims.append((sq or dq or bare, bool(dash)))
+        in_continuation = continues
+    return "".join(output) if injected else dockerfile_text
+
 
 proxy_source = os.environ.get("ORCHESTRATOR_DOCKER_PROXY_CONFIG")
 private_directory = os.environ.get("DOCKER_CONFIG")
@@ -297,6 +371,7 @@ if proxy_source and private_directory and Path(proxy_source).is_file():
         private_config.write_text(json.dumps(settings), encoding="utf-8")
         private_config.chmod(0o600)
 
+pip_index_url = os.environ.get("ORCHESTRATOR_PIP_INDEX_URL", DEFAULT_PIP_INDEX_URL).strip()
 plan = json.loads(Path("build-plan.json").read_text())
 references = {}
 for item in plan:
@@ -305,10 +380,18 @@ for item in plan:
     context = item.get("context")
     if context is None:
         raise SystemExit(f"service {name} is missing a local build context")
-    command = ["docker", "build", "-t", destination]
     dockerfile = item["dockerfile"]
-    command.extend(["-f", dockerfile, context])
-    subprocess.run(command, check=True)
+    with tempfile.TemporaryDirectory() as injected_dir:
+        build_dockerfile = dockerfile
+        if pip_index_url and Path(dockerfile).is_file():
+            original_text = Path(dockerfile).read_text(encoding="utf-8-sig")
+            injected_text = inject_pip_index_url(original_text, pip_index_url)
+            if injected_text != original_text:
+                candidate = Path(injected_dir) / Path(dockerfile).name
+                candidate.write_text(injected_text, encoding="utf-8")
+                build_dockerfile = str(candidate)
+        command = ["docker", "build", "-t", destination, "-f", build_dockerfile, context]
+        subprocess.run(command, check=True)
     subprocess.run(["docker", "push", destination], check=True)
     references[name] = destination
 

@@ -147,6 +147,7 @@ class Repository(Protocol):
     def save_user_image(self, image: UserImage) -> UserImage: ...
     def list_user_images(self, appid: str) -> list[UserImage]: ...
     def save_base_image(self, image: BaseImage) -> BaseImage: ...
+    def get_base_image(self, source_image: str) -> BaseImage | None: ...
     def list_base_images(self) -> list[BaseImage]: ...
     def create_tech_stack(self, stack: TechStack) -> TechStack: ...
     def get_tech_stack(self, tech_stack_id: str) -> TechStack | None: ...
@@ -443,6 +444,11 @@ class InMemoryRepository:
         with self._lock:
             self.base_images[image.source_image] = self._copy(image)
             return self._copy(image)
+
+    def get_base_image(self, source_image: str) -> BaseImage | None:
+        with self._lock:
+            image = self.base_images.get(source_image)
+            return self._copy(image) if image is not None else None
 
     def list_base_images(self) -> list[BaseImage]:
         with self._lock:
@@ -887,6 +893,9 @@ class MongoRepository:
     def save_base_image(self, image: BaseImage) -> BaseImage:
         self.base_images.replace_one({"source_image": image.source_image}, self._document(image), upsert=True)
         return image
+
+    def get_base_image(self, source_image: str) -> BaseImage | None:
+        return self._model(BaseImage, self.base_images.find_one({"source_image": source_image}))
 
     def list_base_images(self) -> list[BaseImage]:
         return [self._model(BaseImage, document) for document in self.base_images.find({}).sort("source_image", 1)]
